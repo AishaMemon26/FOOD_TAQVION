@@ -1,0 +1,6 @@
+{
+  "name": "TAQVION FOOD",
+  "description": "TAQVION FOOD — Food Ordering, Restaurant Management, Subscription & Live Delivery Platform for Himatnagar, Sabarkantha & India.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
