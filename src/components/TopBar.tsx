@@ -5,7 +5,7 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { useCart } from '../context/CartContext.tsx';
 
 export const TopBar: React.FC = () => {
-  const { dbUser, loginWithGoogle } = useAuth();
+  const { dbUser, openAuthModal } = useAuth();
   const { totalCount } = useCart();
   const location = useLocation();
   const navigate = useNavigate();
@@ -19,13 +19,13 @@ export const TopBar: React.FC = () => {
     { label: 'Account', to: '/account' },
   ];
 
-  const handlePrimaryAction = async () => {
+  const handlePrimaryAction = () => {
     if (totalCount > 0) {
       navigate('/cart');
       return;
     }
     if (!dbUser) {
-      await loginWithGoogle();
+      openAuthModal();
       return;
     }
     navigate('/cart');

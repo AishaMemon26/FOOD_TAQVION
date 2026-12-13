@@ -41,11 +41,6 @@ export const Footer: React.FC = () => {
               </Link>
             </li>
             <li>
-              <Link to="/support" className="hover:text-[#12D9FF] transition-colors">
-                Help &amp; Support
-              </Link>
-            </li>
-            <li>
               <Link to="/about" className="hover:text-[#12D9FF] transition-colors">
                 About Us
               </Link>
@@ -86,10 +81,10 @@ export const Footer: React.FC = () => {
                 Delivery Partner Panel
               </Link>
             </li>
-            {(dbUser?.role === 'super_admin' || dbUser?.role === 'admin') && (
+            {(dbUser?.role === 'founder' || dbUser?.role === 'super_admin' || dbUser?.role === 'admin') && (
               <li>
                 <Link to="/admin" className="text-[#12D9FF] hover:underline font-medium">
-                  Super Admin Console
+                  Founder &amp; Admin Console
                 </Link>
               </li>
             )}
@@ -115,9 +110,6 @@ export const Footer: React.FC = () => {
               </Link>
             </li>
           </ul>
-          <p className="mt-5 text-xs text-white/60">
-            Support Desk: Motipura Circle, Himatnagar, Sabarkantha, Gujarat 383001
-          </p>
         </div>
       </div>
 

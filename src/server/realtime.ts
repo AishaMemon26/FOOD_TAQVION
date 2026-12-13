@@ -13,7 +13,21 @@ interface AuthenticatedClient {
 const clients = new Set<AuthenticatedClient>();
 
 export function initRealtimeServer(server: HttpServer): void {
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      if (pathname !== '/ws') {
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
 
   wss.on('connection', (ws) => {
     let clientRecord: AuthenticatedClient | null = null;
@@ -51,6 +65,7 @@ export function initRealtimeServer(server: HttpServer): void {
           if (
             msg.channel.startsWith('order:') ||
             msg.channel === 'delivery:pool' ||
+            clientRecord.role === 'founder' ||
             clientRecord.role === 'super_admin' ||
             clientRecord.role === 'admin' ||
             msg.channel.startsWith('restaurant:')
@@ -84,7 +99,8 @@ export function broadcastEvent(
 
   for (const client of clients) {
     if (client.ws.readyState !== WebSocket.OPEN) continue;
-    const isAdmin = client.role === 'super_admin' || client.role === 'admin';
+    const isAdmin =
+      client.role === 'founder' || client.role === 'super_admin' || client.role === 'admin';
     const matchesChannel = channels.some((ch) => client.channels.has(ch));
     if (isAdmin || matchesChannel) {
       client.ws.send(message);

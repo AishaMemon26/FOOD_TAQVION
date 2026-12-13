@@ -1,5 +1,17 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  RecaptchaVerifier,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPhoneNumber,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type ConfirmationResult,
+} from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
@@ -7,6 +19,30 @@ export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 
 export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
+export const signInEmailPassword = (email: string, password: string) =>
+  signInWithEmailAndPassword(auth, email, password);
+
+export async function signUpEmailPassword(fullName: string, email: string, password: string) {
+  const cred = await createUserWithEmailAndPassword(auth, email, password);
+  if (fullName.trim()) {
+    await updateProfile(cred.user, { displayName: fullName.trim() });
+  }
+  return cred;
+}
+
+export const sendResetPasswordEmail = (email: string) => sendPasswordResetEmail(auth, email);
+
+export function createPhoneRecaptcha(containerId: string): RecaptchaVerifier {
+  return new RecaptchaVerifier(auth, containerId, { size: 'invisible' });
+}
+
+export async function requestPhoneOtp(
+  phoneE164: string,
+  verifier: RecaptchaVerifier,
+): Promise<ConfirmationResult> {
+  return signInWithPhoneNumber(auth, phoneE164, verifier);
+}
+
 export const logOut = () => signOut(auth);
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {

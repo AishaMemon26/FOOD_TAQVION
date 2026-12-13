@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import { eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { users } from '../db/schema.ts';
@@ -11,7 +11,8 @@ export type UserRole =
   | 'restaurant_staff'
   | 'delivery_partner'
   | 'admin'
-  | 'super_admin';
+  | 'super_admin'
+  | 'founder';
 
 export interface DbUserRecord {
   id: number;
@@ -22,6 +23,9 @@ export interface DbUserRecord {
   role: UserRole;
   avatarUrl: string;
   isActive: boolean;
+  isFounderVerified: boolean;
+  mfaEnrolled: boolean;
+  founderClaimedAt: Date | null;
 }
 
 export interface AuthRequest extends Request {
@@ -29,28 +33,59 @@ export interface AuthRequest extends Request {
   dbUser?: DbUserRecord;
 }
 
-const FOUNDER_EMAIL = (process.env['FOUNDER_ADMIN_EMAIL'] || 'faridamemon231@gmail.com')
+export const FOUNDER_EMAIL = (process.env['FOUNDER_ADMIN_EMAIL'] || 'faridamemon231@gmail.com')
   .trim()
   .toLowerCase();
 
+export function isFounderPrivileged(role: string): boolean {
+  return role === 'founder' || role === 'super_admin';
+}
+
+export function isAdminPrivileged(role: string): boolean {
+  return role === 'founder' || role === 'super_admin' || role === 'admin';
+}
+
 export async function syncFirebaseUserToDb(decoded: DecodedIdToken): Promise<DbUserRecord> {
   const email = (decoded.email ?? '').trim().toLowerCase();
-  const displayName = decoded.name || email.split('@')[0] || 'Taqvion User';
+  const phone = (decoded.phone_number ?? '').trim();
+  const displayName = decoded.name || email.split('@')[0] || phone || 'Taqvion User';
   const avatarUrl = decoded.picture || '';
-  const isFounder = Boolean(email && decoded.email_verified && email === FOUNDER_EMAIL);
+  const hasMfa = Boolean(decoded.firebase?.sign_in_second_factor);
+  const matchesFounderEmail = Boolean(email && decoded.email_verified && email === FOUNDER_EMAIL);
+
+  let allowFounderBootstrap = false;
+  if (matchesFounderEmail) {
+    // Ensure a single verified Founder identity claims the platform, preventing duplicate UID hijacking
+    const otherVerifiedFounder = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.isFounderVerified, true), ne(users.uid, decoded.uid)))
+      .limit(1);
+    allowFounderBootstrap = otherVerifiedFounder.length === 0;
+  }
 
   const existing = await db.select().from(users).where(eq(users.uid, decoded.uid)).limit(1);
 
   if (existing.length > 0) {
     const row = existing[0];
-    const nextRole = isFounder ? 'super_admin' : (row.role as UserRole);
+    const nextRole: UserRole = allowFounderBootstrap ? 'founder' : (row.role as UserRole);
+    const nextFounderVerified = allowFounderBootstrap ? true : row.isFounderVerified;
+    const nextMfaEnrolled = hasMfa || row.mfaEnrolled;
+    const nextClaimedAt = allowFounderBootstrap
+      ? (row.founderClaimedAt ?? new Date())
+      : row.founderClaimedAt;
+
     const updated = await db
       .update(users)
       .set({
         email: email || row.email,
+        phone: row.phone || phone,
         fullName: row.fullName || displayName,
         avatarUrl: row.avatarUrl || avatarUrl,
         role: nextRole,
+        isFounderVerified: nextFounderVerified,
+        mfaEnrolled: nextMfaEnrolled,
+        founderClaimedAt: nextClaimedAt,
         updatedAt: new Date(),
       })
       .where(eq(users.id, row.id))
@@ -66,23 +101,31 @@ export async function syncFirebaseUserToDb(decoded: DecodedIdToken): Promise<DbU
       role: finalRow.role as UserRole,
       avatarUrl: finalRow.avatarUrl,
       isActive: finalRow.isActive,
+      isFounderVerified: finalRow.isFounderVerified,
+      mfaEnrolled: finalRow.mfaEnrolled,
+      founderClaimedAt: finalRow.founderClaimedAt,
     };
   }
 
+  const fallbackEmail = email || `${decoded.uid}@taqvion.local`;
   const inserted = await db
     .insert(users)
     .values({
       uid: decoded.uid,
-      email: email || `${decoded.uid}@taqvion.local`,
+      email: fallbackEmail,
+      phone,
       fullName: displayName,
       avatarUrl,
-      role: isFounder ? 'super_admin' : 'customer',
+      role: allowFounderBootstrap ? 'founder' : 'customer',
       isActive: true,
+      isFounderVerified: allowFounderBootstrap,
+      mfaEnrolled: hasMfa,
+      founderClaimedAt: allowFounderBootstrap ? new Date() : null,
     })
     .onConflictDoUpdate({
       target: users.uid,
       set: {
-        email: email || `${decoded.uid}@taqvion.local`,
+        email: fallbackEmail,
         updatedAt: new Date(),
       },
     })
@@ -98,6 +141,9 @@ export async function syncFirebaseUserToDb(decoded: DecodedIdToken): Promise<DbU
     role: row.role as UserRole,
     avatarUrl: row.avatarUrl,
     isActive: row.isActive,
+    isFounderVerified: row.isFounderVerified,
+    mfaEnrolled: row.mfaEnrolled,
+    founderClaimedAt: row.founderClaimedAt,
   };
 }
 
@@ -146,4 +192,18 @@ export const requireRoles = (...allowedRoles: UserRole[]) => {
     }
     next();
   };
+};
+
+export const requireFounder = (req: AuthRequest, res: Response, next: NextFunction): void => {
+  if (!req.dbUser) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  if (!isFounderPrivileged(req.dbUser.role)) {
+    res.status(403).json({
+      error: 'Forbidden: This action is restricted exclusively to the authorized TAQVION Founder.',
+    });
+    return;
+  }
+  next();
 };

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, isNotNull } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import {
   appSettings,
@@ -12,6 +12,7 @@ import {
   menuItems,
   notifications,
   restaurantApplications,
+  restaurantSubscriptions,
   restaurants,
   reviews,
   subscriptionPlans,
@@ -33,12 +34,15 @@ publicRoutes.get('/catalog', async (_req, res) => {
 
     const [
       restaurantList,
+      allSubs,
       bannerList,
       cuisineList,
       categoryList,
       zoneList,
       couponList,
       popularDishes,
+      specialOffers,
+      allAvailableDishes,
       planList,
       settingsList,
     ] = await Promise.all([
@@ -47,6 +51,7 @@ publicRoutes.get('/catalog', async (_req, res) => {
         .from(restaurants)
         .where(and(eq(restaurants.isApproved, true), eq(restaurants.status, 'approved')))
         .orderBy(desc(restaurants.rating)),
+      db.select().from(restaurantSubscriptions).orderBy(desc(restaurantSubscriptions.createdAt)),
       db.select().from(banners).where(eq(banners.isActive, true)).orderBy(banners.displayOrder),
       db.select().from(cuisines).where(eq(cuisines.isActive, true)).orderBy(cuisines.displayOrder),
       db
@@ -81,23 +86,111 @@ publicRoutes.get('/catalog', async (_req, res) => {
           ),
         )
         .limit(8),
+      db
+        .select({
+          id: menuItems.id,
+          restaurantId: menuItems.restaurantId,
+          restaurantName: restaurants.name,
+          restaurantSlug: restaurants.slug,
+          name: menuItems.name,
+          description: menuItems.description,
+          priceInr: menuItems.priceInr,
+          discountPriceInr: menuItems.discountPriceInr,
+          imageUrl: menuItems.imageUrl,
+          isVeg: menuItems.isVeg,
+          categoryName: menuItems.categoryName,
+          prepMinutes: menuItems.prepMinutes,
+        })
+        .from(menuItems)
+        .innerJoin(restaurants, eq(menuItems.restaurantId, restaurants.id))
+        .where(
+          and(
+            isNotNull(menuItems.discountPriceInr),
+            eq(menuItems.isAvailable, true),
+            eq(restaurants.isApproved, true),
+          ),
+        )
+        .limit(8),
+      db
+        .select({
+          id: menuItems.id,
+          restaurantId: menuItems.restaurantId,
+          restaurantName: restaurants.name,
+          restaurantSlug: restaurants.slug,
+          name: menuItems.name,
+          description: menuItems.description,
+          priceInr: menuItems.priceInr,
+          discountPriceInr: menuItems.discountPriceInr,
+          imageUrl: menuItems.imageUrl,
+          isVeg: menuItems.isVeg,
+          categoryName: menuItems.categoryName,
+          prepMinutes: menuItems.prepMinutes,
+        })
+        .from(menuItems)
+        .innerJoin(restaurants, eq(menuItems.restaurantId, restaurants.id))
+        .where(
+          and(
+            eq(menuItems.isAvailable, true),
+            eq(menuItems.isSoldOut, false),
+            eq(restaurants.isApproved, true),
+          ),
+        )
+        .limit(32),
       db.select().from(subscriptionPlans).where(eq(subscriptionPlans.isActive, true)),
       db.select().from(appSettings),
     ]);
 
-    const settingsMap: Record<string, string> = {};
+    const now = new Date();
+    const latestSubByRest = new Map<number, typeof allSubs[number]>();
+    for (const s of allSubs) {
+      if (!latestSubByRest.has(s.restaurantId)) {
+        latestSubByRest.set(s.restaurantId, s);
+      }
+    }
+
+    // Hide restaurants whose subscription is strictly expired/past grace period from active ordering catalog
+    const activeRestaurants = restaurantList
+      .map((r) => {
+        const sub = latestSubByRest.get(r.id);
+        let subStatus = 'active';
+        if (sub) {
+          if (sub.status === 'expired' || sub.status === 'cancelled' || now > new Date(sub.graceEndDate)) {
+            subStatus = 'expired';
+          } else if (now > new Date(sub.expiryDate)) {
+            subStatus = 'grace_period';
+          } else {
+            subStatus = sub.status;
+          }
+        }
+        return { ...r, subscriptionStatus: subStatus };
+      })
+      .filter((r) => r.subscriptionStatus !== 'expired');
+
+    const activeRestIds = new Set(activeRestaurants.map((r) => r.id));
+
+    const settingsMap: Record<string, string> = {
+      merchant_upi_id: 'taqvionfood@upi',
+      cashback_percent: '5',
+      max_coin_redeem_percent: '20',
+      support_whatsapp: '+91 98250 11223',
+      gst_percent: '5',
+    };
     for (const s of settingsList) {
       settingsMap[s.key] = s.value;
     }
+    settingsMap['razorpay_live_enabled'] =
+      Boolean(process.env['RAZORPAY_KEY_ID'] && process.env['RAZORPAY_KEY_SECRET']) ? 'true' : 'false';
 
     res.json({
-      restaurants: restaurantList,
+      restaurants: activeRestaurants,
       banners: bannerList,
       cuisines: cuisineList,
       categories: categoryList,
       zones: zoneList,
       coupons: couponList,
-      popularDishes,
+      popularDishes: popularDishes.filter((d) => activeRestIds.has(d.restaurantId)),
+      specialOffers: specialOffers.filter((d) => activeRestIds.has(d.restaurantId)),
+      allDishes: allAvailableDishes.filter((d) => activeRestIds.has(d.restaurantId)),
       subscriptionPlans: planList,
       settings: settingsMap,
     });
@@ -117,7 +210,7 @@ publicRoutes.get('/restaurants/:slug', async (req, res) => {
       return;
     }
     const restaurant = found[0];
-    const [items, reviewList] = await Promise.all([
+    const [items, reviewList, subRows, settingsRows] = await Promise.all([
       db
         .select()
         .from(menuItems)
@@ -129,6 +222,7 @@ publicRoutes.get('/restaurants/:slug', async (req, res) => {
           rating: reviews.rating,
           comment: reviews.comment,
           restaurantReply: reviews.restaurantReply,
+          isFlagged: reviews.isFlagged,
           createdAt: reviews.createdAt,
           customerName: users.fullName,
         })
@@ -137,9 +231,35 @@ publicRoutes.get('/restaurants/:slug', async (req, res) => {
         .where(eq(reviews.restaurantId, restaurant.id))
         .orderBy(desc(reviews.createdAt))
         .limit(20),
+      db
+        .select()
+        .from(restaurantSubscriptions)
+        .where(eq(restaurantSubscriptions.restaurantId, restaurant.id))
+        .orderBy(desc(restaurantSubscriptions.createdAt))
+        .limit(1),
+      db.select().from(appSettings),
     ]);
 
-    res.json({ restaurant, menuItems: items, reviews: reviewList });
+    const now = new Date();
+    const sub = subRows[0];
+    let subscriptionStatus = 'active';
+    if (sub && (sub.status === 'expired' || sub.status === 'cancelled' || now > new Date(sub.graceEndDate))) {
+      subscriptionStatus = 'expired';
+    } else if (sub && now > new Date(sub.expiryDate)) {
+      subscriptionStatus = 'grace_period';
+    }
+
+    const settingsMap = Object.fromEntries(settingsRows.map((s) => [s.key, s.value]));
+
+    res.json({
+      restaurant: { ...restaurant, subscriptionStatus },
+      menuItems: items,
+      reviews: reviewList,
+      rewardsConfig: {
+        cashbackPercent: Number(settingsMap['cashback_percent'] ?? 5),
+        maxCoinRedeemPercent: Number(settingsMap['max_coin_redeem_percent'] ?? 20),
+      },
+    });
   } catch (error) {
     console.error('Failed to load restaurant detail:', error);
     res.status(500).json({ error: 'Unable to load restaurant details.' });
@@ -230,6 +350,8 @@ publicRoutes.post('/onboarding/restaurant', requireAuth, async (req: AuthRequest
     const city = String(body.city ?? 'Himatnagar').trim();
     const district = String(body.district ?? 'Sabarkantha').trim();
     const postalCode = String(body.postalCode ?? '383001').trim();
+    const lat = Number.isFinite(Number(body.lat)) ? Number(body.lat) : 23.5969;
+    const lng = Number.isFinite(Number(body.lng)) ? Number(body.lng) : 72.963;
     const category = String(body.category ?? 'Restaurant').trim();
     const cuisine = String(body.cuisine ?? 'Gujarati').trim();
     const openingHours = String(body.openingHours ?? '10:00 AM - 11:00 PM').trim();
@@ -256,6 +378,8 @@ publicRoutes.post('/onboarding/restaurant', requireAuth, async (req: AuthRequest
         city,
         district,
         postalCode,
+        lat,
+        lng,
         category,
         cuisine,
         openingHours,
@@ -267,14 +391,14 @@ publicRoutes.post('/onboarding/restaurant', requireAuth, async (req: AuthRequest
       .returning();
 
     await db.insert(notifications).values({
-      targetRole: 'super_admin',
+      targetRole: 'founder',
       title: 'New Restaurant Partner Application',
       body: `${restaurantName} (${city}) submitted onboarding documents for approval.`,
       type: 'admin_alert',
       referenceId: String(created[0].id),
     });
 
-    broadcastEvent(['role:super_admin', 'role:admin'], 'notification:new', {
+    broadcastEvent(['role:founder', 'role:super_admin', 'role:admin'], 'notification:new', {
       title: 'New Restaurant Application',
       restaurantName,
     });
@@ -340,14 +464,14 @@ publicRoutes.post('/onboarding/delivery', requireAuth, async (req: AuthRequest, 
       .returning();
 
     await db.insert(notifications).values({
-      targetRole: 'super_admin',
+      targetRole: 'founder',
       title: 'New Delivery Partner Application',
       body: `${fullName} applied for ${zoneName} (${vehicleNumber}).`,
       type: 'admin_alert',
       referenceId: String(created[0].id),
     });
 
-    broadcastEvent(['role:super_admin', 'role:admin'], 'notification:new', {
+    broadcastEvent(['role:founder', 'role:super_admin', 'role:admin'], 'notification:new', {
       title: 'New Delivery Partner Application',
       fullName,
     });

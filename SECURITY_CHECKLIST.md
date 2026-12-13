@@ -1,8 +1,9 @@
 # TAQVION FOOD — Security Checklist
 
-- **Authentication**: Every private `/api/*` and `/ws` connection verifies Firebase ID tokens via `firebase-admin` (`verifyIdToken`).
-- **Role-Based Access Control**: Roles (`customer`, `restaurant_owner`, `restaurant_staff`, `delivery_partner`, `admin`, `super_admin`) are resolved strictly from the server `users` table and `FOUNDER_ADMIN_EMAIL`. Client-supplied roles are never trusted.
-- **Parameterized SQL**: All PostgreSQL queries use Drizzle ORM parameterized builders (`eq`, `and`, `inArray`).
+- **Authentication**: Every private `/api/*` and `/ws` connection verifies authentic Firebase ID tokens via `firebase-admin` (`verifyIdToken`). Email/Password, Password Reset, Google Sign-In, and Mobile OTP are supported via Firebase Authentication.
+- **Founder Claim Lock & Privilege Separation**: Platform Founder (`founder` role matched to `FOUNDER_ADMIN_EMAIL`) uses a single verified UID lock (`is_founder_verified`) and cannot be demoted or deactivated. Sensitive governance routes (subscription pricing, financial refunds, global commission/GST settings, banners, categories/cuisines, user roles, audit logs) require `requireFounder`.
+- **Role & Resource Isolation**: Customer addresses, favorites, orders, notifications, and reviews are scoped to `req.dbUser.id`. Reviews require a verified `delivered` order belonging to the customer.
+- **Active-Delivery-Only GPS Tracking**: Rider coordinates are accepted only while the rider is approved, online, and fulfilling an active assigned order, and are automatically stopped and stripped from customer order responses once an order reaches `delivered`, `cancelled`, or `refunded`.
+- **Payment Integrity**: Online payments validate `razorpayOrderId` matches, use constant-time `crypto.timingSafeEqual` HMAC-SHA256 verification, block test-mode signatures when `NODE_ENV === 'production'`, and deduplicate Razorpay webhooks with deterministic SHA-256 payload hashing.
+- **Parameterized SQL & Strict RLS**: All PostgreSQL queries run through Drizzle ORM parameterized builders, and `supabase/migrations/003_complete_audit_hardening.sql` enables strict RLS across all 28 tables.
 - **Secret Isolation**: `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `FCM_SERVER_KEY`, and `WHATSAPP_API_TOKEN` remain server-side only.
-- **Atomic Concurrency**: Delivery partner claiming uses `WHERE delivery_partner_id IS NULL` inside a PostgreSQL transaction; order creation enforces `idempotency_key` uniqueness.
-- **PWA Cache Hygiene**: Workbox `navigateFallbackDenylist` excludes `/api/` and `/ws` so private customer or order data is never cached in the service worker.

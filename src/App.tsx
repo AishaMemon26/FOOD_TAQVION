@@ -4,6 +4,7 @@ import { AuthProvider } from './context/AuthContext.tsx';
 import { CartProvider } from './context/CartContext.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { Footer } from './components/Footer.tsx';
+import { AuthModal } from './components/AuthModal.tsx';
 import { OfflineIndicator } from './components/PWAInstallButton.tsx';
 import { HomePage } from './pages/public/HomePage.tsx';
 import { RestaurantsPage } from './pages/public/RestaurantsPage.tsx';
@@ -57,6 +58,7 @@ export default function App() {
             </main>
             <Footer />
             <OfflineIndicator />
+            <AuthModal />
           </div>
         </CartProvider>
       </AuthProvider>

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import {
   deliveryEarnings,
@@ -10,8 +10,14 @@ import {
   orders,
   payments,
   restaurants,
+  users,
 } from '../../db/schema.ts';
-import { requireAuth, requireRoles, type AuthRequest } from '../../middleware/auth.ts';
+import {
+  isAdminPrivileged,
+  requireAuth,
+  requireRoles,
+  type AuthRequest,
+} from '../../middleware/auth.ts';
 import { canTransitionOrder } from '../orderStateMachine.ts';
 import { broadcastEvent } from '../realtime.ts';
 
@@ -19,12 +25,12 @@ export const deliveryRoutes = Router();
 
 deliveryRoutes.use(
   requireAuth,
-  requireRoles('delivery_partner', 'admin', 'super_admin'),
+  requireRoles('delivery_partner', 'admin', 'super_admin', 'founder'),
 );
 
 async function resolveDeliveryPartner(req: AuthRequest, partnerIdParam?: number) {
   const user = req.dbUser!;
-  const isAdmin = user.role === 'admin' || user.role === 'super_admin';
+  const isAdmin = isAdminPrivileged(user.role);
   if (isAdmin && partnerIdParam) {
     const rows = await db
       .select()
@@ -50,6 +56,15 @@ async function resolveDeliveryPartner(req: AuthRequest, partnerIdParam?: number)
   return null;
 }
 
+function parseRejectedOrderIds(jsonStr: string | null | undefined): number[] {
+  try {
+    const parsed = JSON.parse(jsonStr || '[]');
+    return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isFinite) : [];
+  } catch {
+    return [];
+  }
+}
+
 deliveryRoutes.get('/overview', async (req: AuthRequest, res) => {
   try {
     const partnerId = req.query.partnerId ? Number(req.query.partnerId) : undefined;
@@ -62,26 +77,31 @@ deliveryRoutes.get('/overview', async (req: AuthRequest, res) => {
       return;
     }
 
+    const canSeePool = partner.isApproved && partner.isOnline;
+    const rejectedIds = new Set(parseRejectedOrderIds(partner.rejectedOrderIdsJson));
+
     const [availableOrders, assignedOrders, earningsRows, allPartnersForAdmin] = await Promise.all([
-      db
-        .select({
-          order: orders,
-          restaurantName: restaurants.name,
-          restaurantAddress: restaurants.address,
-          restaurantLat: restaurants.lat,
-          restaurantLng: restaurants.lng,
-          restaurantPhone: restaurants.phone,
-        })
-        .from(orders)
-        .innerJoin(restaurants, eq(orders.restaurantId, restaurants.id))
-        .where(
-          and(
-            inArray(orders.status, ['restaurant_accepted', 'preparing', 'ready_for_pickup']),
-            isNull(orders.deliveryPartnerId),
-          ),
-        )
-        .orderBy(desc(orders.createdAt))
-        .limit(20),
+      canSeePool
+        ? db
+            .select({
+              order: orders,
+              restaurantName: restaurants.name,
+              restaurantAddress: restaurants.address,
+              restaurantLat: restaurants.lat,
+              restaurantLng: restaurants.lng,
+              restaurantPhone: restaurants.phone,
+            })
+            .from(orders)
+            .innerJoin(restaurants, eq(orders.restaurantId, restaurants.id))
+            .where(
+              and(
+                inArray(orders.status, ['restaurant_accepted', 'preparing', 'ready_for_pickup']),
+                isNull(orders.deliveryPartnerId),
+              ),
+            )
+            .orderBy(desc(orders.createdAt))
+            .limit(20)
+        : Promise.resolve([]),
       db
         .select({
           order: orders,
@@ -101,7 +121,7 @@ deliveryRoutes.get('/overview', async (req: AuthRequest, res) => {
         .from(deliveryEarnings)
         .where(eq(deliveryEarnings.deliveryPartnerId, partner.id))
         .orderBy(desc(deliveryEarnings.createdAt)),
-      req.dbUser!.role === 'super_admin' || req.dbUser!.role === 'admin'
+      isAdminPrivileged(req.dbUser!.role)
         ? db.select({ id: deliveryPartners.id, fullName: deliveryPartners.fullName }).from(deliveryPartners)
         : Promise.resolve([]),
     ]);
@@ -135,14 +155,16 @@ deliveryRoutes.get('/overview', async (req: AuthRequest, res) => {
     res.json({
       partner,
       switchablePartners: allPartnersForAdmin,
-      availableOrders: availableOrders.map((r) => ({
-        ...r.order,
-        restaurantName: r.restaurantName,
-        restaurantAddress: r.restaurantAddress,
-        restaurantLat: r.restaurantLat,
-        restaurantLng: r.restaurantLng,
-        restaurantPhone: r.restaurantPhone,
-      })),
+      availableOrders: availableOrders
+        .filter((r) => !rejectedIds.has(r.order.id))
+        .map((r) => ({
+          ...r.order,
+          restaurantName: r.restaurantName,
+          restaurantAddress: r.restaurantAddress,
+          restaurantLat: r.restaurantLat,
+          restaurantLng: r.restaurantLng,
+          restaurantPhone: r.restaurantPhone,
+        })),
       activeOrders,
       historyOrders,
       earnings: earningsRows,
@@ -165,6 +187,10 @@ deliveryRoutes.post('/toggle-online', async (req: AuthRequest, res) => {
     const partner = await resolveDeliveryPartner(req, partnerId);
     if (!partner) {
       res.status(404).json({ error: 'Partner not found.' });
+      return;
+    }
+    if (!partner.isApproved) {
+      res.status(403).json({ error: 'Your delivery partner profile must be approved before going online.' });
       return;
     }
     const nextState = req.body.isOnline !== undefined ? Boolean(req.body.isOnline) : !partner.isOnline;
@@ -191,6 +217,10 @@ deliveryRoutes.post('/orders/:orderId/claim', async (req: AuthRequest, res) => {
       res.status(403).json({ error: 'Approved delivery partner profile required.' });
       return;
     }
+    if (!partner.isOnline && !isAdminPrivileged(req.dbUser!.role)) {
+      res.status(403).json({ error: 'Go online first to accept delivery requests.' });
+      return;
+    }
 
     const claimed = await db.transaction(async (tx) => {
       const updated = await tx
@@ -198,6 +228,7 @@ deliveryRoutes.post('/orders/:orderId/claim', async (req: AuthRequest, res) => {
         .set({
           deliveryPartnerId: partner.id,
           status: 'delivery_partner_assigned',
+          assignmentExpiresAt: new Date(Date.now() + 10 * 60000),
           updatedAt: new Date(),
         })
         .where(
@@ -248,6 +279,7 @@ deliveryRoutes.post('/orders/:orderId/claim', async (req: AuthRequest, res) => {
         `user:${claimed.customerUserId}`,
         `restaurant:${claimed.restaurantId}`,
         'delivery:pool',
+        'role:founder',
         'role:super_admin',
       ],
       'partner:assigned',
@@ -258,6 +290,68 @@ deliveryRoutes.post('/orders/:orderId/claim', async (req: AuthRequest, res) => {
   } catch (error) {
     console.error('Claim order failed:', error);
     res.status(500).json({ error: 'Unable to claim delivery.' });
+  }
+});
+
+// Reject or release delivery request back into pool
+deliveryRoutes.post('/orders/:orderId/reject', async (req: AuthRequest, res) => {
+  try {
+    const orderId = Number(req.params.orderId);
+    const { partnerId, reason } = req.body as { partnerId?: number; reason?: string };
+    const partner = await resolveDeliveryPartner(req, partnerId);
+    if (!partner) {
+      res.status(404).json({ error: 'Partner profile not found.' });
+      return;
+    }
+
+    const rejected = Array.from(new Set([...parseRejectedOrderIds(partner.rejectedOrderIdsJson), orderId])).slice(-50);
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(deliveryPartners)
+        .set({
+          rejectedOrderIdsJson: JSON.stringify(rejected),
+          updatedAt: new Date(),
+        })
+        .where(eq(deliveryPartners.id, partner.id));
+
+      const assigned = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, orderId), eq(orders.deliveryPartnerId, partner.id)))
+        .limit(1);
+
+      if (assigned.length > 0 && assigned[0].status === 'delivery_partner_assigned') {
+        await tx
+          .update(orders)
+          .set({
+            deliveryPartnerId: null,
+            status: 'ready_for_pickup',
+            assignmentExpiresAt: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(orders.id, orderId));
+
+        await tx.insert(orderStatusHistory).values({
+          orderId,
+          fromStatus: 'delivery_partner_assigned',
+          toStatus: 'ready_for_pickup',
+          changedByUserId: req.dbUser!.id,
+          actorRole: req.dbUser!.role,
+          note: reason?.trim() || `${partner.fullName} rejected request; returned to delivery pool`,
+        });
+      }
+    });
+
+    broadcastEvent(['delivery:pool', 'role:delivery_partner', 'role:founder', 'role:super_admin'], 'order:updated', {
+      orderId,
+      reopened: true,
+    });
+
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Reject delivery order failed:', error);
+    res.status(500).json({ error: 'Unable to reject delivery request.' });
   }
 });
 
@@ -306,14 +400,24 @@ deliveryRoutes.post('/orders/:orderId/status', async (req: AuthRequest, res) => 
 
     await db.transaction(async (tx) => {
       const isCodCompleted = nextStatus === 'delivered' && order.paymentMethod === 'cod';
-      await tx
+      const updatedRows = await tx
         .update(orders)
         .set({
           status: nextStatus,
           paymentStatus: isCodCompleted ? 'cod_collected' : order.paymentStatus,
+          deliveredAt: nextStatus === 'delivered' ? new Date() : order.deliveredAt,
           updatedAt: new Date(),
         })
-        .where(eq(orders.id, orderId));
+        .where(
+          nextStatus === 'delivered'
+            ? and(eq(orders.id, orderId), ne(orders.status, 'delivered'))
+            : eq(orders.id, orderId),
+        )
+        .returning({ id: orders.id });
+
+      if (nextStatus === 'delivered' && updatedRows.length === 0) {
+        return;
+      }
 
       await tx.insert(orderStatusHistory).values({
         orderId,
@@ -341,10 +445,20 @@ deliveryRoutes.post('/orders/:orderId/status', async (req: AuthRequest, res) => 
             .where(eq(payments.orderId, orderId));
         }
 
+        if (order.coinsEarned > 0) {
+          await tx
+            .update(users)
+            .set({
+              loyaltyCoins: sql`${users.loyaltyCoins} + ${order.coinsEarned}`,
+              updatedAt: new Date(),
+            })
+            .where(eq(users.id, order.customerUserId));
+        }
+
         await tx
           .update(deliveryPartners)
           .set({
-            totalDeliveries: partner.totalDeliveries + 1,
+            totalDeliveries: sql`${deliveryPartners.totalDeliveries} + 1`,
             updatedAt: new Date(),
           })
           .where(eq(deliveryPartners.id, partner.id));
@@ -372,7 +486,9 @@ deliveryRoutes.post('/orders/:orderId/status', async (req: AuthRequest, res) => 
         }`,
         body:
           nextStatus === 'delivered'
-            ? 'Your TAQVION FOOD order has been delivered. Enjoy your meal!'
+            ? `Your TAQVION FOOD order has been delivered.${
+                order.coinsEarned > 0 ? ` +${order.coinsEarned} TAQVION Coins credited!` : ' Enjoy your meal!'
+              }`
             : `${partner.fullName} is ${nextStatus.replaceAll('_', ' ')} with your order.`,
         type: 'delivery',
         referenceId: String(orderId),
@@ -380,9 +496,15 @@ deliveryRoutes.post('/orders/:orderId/status', async (req: AuthRequest, res) => 
     });
 
     broadcastEvent(
-      [`order:${orderId}`, `user:${order.customerUserId}`, `restaurant:${order.restaurantId}`, 'role:super_admin'],
+      [
+        `order:${orderId}`,
+        `user:${order.customerUserId}`,
+        `restaurant:${order.restaurantId}`,
+        'role:founder',
+        'role:super_admin',
+      ],
       'order:updated',
-      { orderId, status: nextStatus },
+      { orderId, status: nextStatus, gpsTrackingStopped: nextStatus === 'delivered' },
     );
 
     res.json({ ok: true, status: nextStatus });
@@ -392,6 +514,7 @@ deliveryRoutes.post('/orders/:orderId/status', async (req: AuthRequest, res) => 
   }
 });
 
+// Active-delivery-only GPS tracking
 deliveryRoutes.post('/location', async (req: AuthRequest, res) => {
   try {
     const { orderId, lat, lng, heading, speedKmh, partnerId } = req.body as {
@@ -404,8 +527,12 @@ deliveryRoutes.post('/location', async (req: AuthRequest, res) => {
     };
 
     const partner = await resolveDeliveryPartner(req, partnerId);
-    if (!partner) {
-      res.status(404).json({ error: 'Partner not found.' });
+    if (!partner || !partner.isApproved) {
+      res.status(403).json({ error: 'Approved delivery partner profile required.' });
+      return;
+    }
+    if (!partner.isOnline) {
+      res.status(400).json({ error: 'Location sharing is disabled while partner is offline.' });
       return;
     }
 
@@ -413,6 +540,29 @@ deliveryRoutes.post('/location', async (req: AuthRequest, res) => {
     const cleanLng = Number(lng);
     if (!Number.isFinite(cleanLat) || !Number.isFinite(cleanLng)) {
       res.status(400).json({ error: 'Valid GPS coordinates are required.' });
+      return;
+    }
+
+    if (!orderId) {
+      res.status(400).json({
+        error: 'Live GPS tracking is only active while fulfilling an assigned order.',
+      });
+      return;
+    }
+
+    const ordRows = await db
+      .select()
+      .from(orders)
+      .where(and(eq(orders.id, Number(orderId)), eq(orders.deliveryPartnerId, partner.id)))
+      .limit(1);
+
+    if (
+      ordRows.length === 0 ||
+      ['delivered', 'cancelled', 'refunded'].includes(ordRows[0].status)
+    ) {
+      res.status(400).json({
+        error: 'GPS tracking automatically stops once the order is delivered or cancelled.',
+      });
       return;
     }
 
@@ -425,37 +575,27 @@ deliveryRoutes.post('/location', async (req: AuthRequest, res) => {
       })
       .where(eq(deliveryPartners.id, partner.id));
 
-    if (orderId) {
-      const ordRows = await db
-        .select()
-        .from(orders)
-        .where(and(eq(orders.id, Number(orderId)), eq(orders.deliveryPartnerId, partner.id)))
-        .limit(1);
+    await db.insert(deliveryLocations).values({
+      orderId: Number(orderId),
+      deliveryPartnerId: partner.id,
+      lat: cleanLat,
+      lng: cleanLng,
+      heading: Number(heading ?? 0),
+      speedKmh: Number(speedKmh ?? 24),
+    });
 
-      if (ordRows.length > 0 && !['delivered', 'cancelled', 'refunded'].includes(ordRows[0].status)) {
-        await db.insert(deliveryLocations).values({
-          orderId: Number(orderId),
-          deliveryPartnerId: partner.id,
-          lat: cleanLat,
-          lng: cleanLng,
-          heading: Number(heading ?? 0),
-          speedKmh: Number(speedKmh ?? 24),
-        });
+    broadcastEvent(
+      [`order:${orderId}`, `user:${ordRows[0].customerUserId}`, 'role:founder', 'role:super_admin'],
+      'delivery:location',
+      {
+        orderId: Number(orderId),
+        lat: cleanLat,
+        lng: cleanLng,
+        partnerName: partner.fullName,
+      },
+    );
 
-        broadcastEvent(
-          [`order:${orderId}`, `user:${ordRows[0].customerUserId}`, 'role:super_admin'],
-          'delivery:location',
-          {
-            orderId: Number(orderId),
-            lat: cleanLat,
-            lng: cleanLng,
-            partnerName: partner.fullName,
-          },
-        );
-      }
-    }
-
-    res.json({ ok: true });
+    res.json({ ok: true, trackingActive: true });
   } catch (error) {
     console.error('GPS update error:', error);
     res.status(500).json({ error: 'Could not update location.' });

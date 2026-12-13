@@ -26,7 +26,24 @@ export async function ensureSeeded(): Promise<void> {
   return seedPromise;
 }
 
+async function ensureDefaultPlatformSettings(): Promise<void> {
+  await db
+    .insert(appSettings)
+    .values([
+      { key: 'platform_commission_percent', value: '0' },
+      { key: 'gst_percent', value: '5' },
+      { key: 'default_delivery_fee_inr', value: '25' },
+      { key: 'support_whatsapp', value: '+91 98250 11223' },
+      { key: 'primary_region', value: 'Himatnagar & Sabarkantha, Gujarat' },
+      { key: 'merchant_upi_id', value: 'taqvionfood@upi' },
+      { key: 'cashback_percent', value: '5' },
+      { key: 'max_coin_redeem_percent', value: '20' },
+    ])
+    .onConflictDoNothing();
+}
+
 async function runSeed(): Promise<void> {
+  await ensureDefaultPlatformSettings();
   const existing = await db.select({ value: count() }).from(restaurants);
   if (Number(existing[0]?.value ?? 0) > 0) {
     return;
@@ -667,14 +684,5 @@ async function runSeed(): Promise<void> {
     },
   ]);
 
-  await db
-    .insert(appSettings)
-    .values([
-      { key: 'platform_commission_percent', value: '0' },
-      { key: 'gst_percent', value: '5' },
-      { key: 'default_delivery_fee_inr', value: '25' },
-      { key: 'support_whatsapp', value: '+91 98250 11223' },
-      { key: 'primary_region', value: 'Himatnagar & Sabarkantha, Gujarat' },
-    ])
-    .onConflictDoNothing();
+  await ensureDefaultPlatformSettings();
 }

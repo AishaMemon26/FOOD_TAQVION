@@ -1,8 +1,19 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Bike, CheckCircle2, LocateFixed, Navigation, Phone, RefreshCw } from 'lucide-react';
+import {
+  Bell,
+  Bike,
+  CheckCircle2,
+  Headphones,
+  LocateFixed,
+  Navigation,
+  Phone,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { authFetch } from '../../lib/firebase.ts';
+import { playOrderChime, requestBrowserAlertPermission } from '../../lib/liveAlerts.ts';
 import type { OrderRecord } from '../../types/taqvion.ts';
 
 interface DeliveryOverviewPayload {
@@ -15,6 +26,7 @@ interface DeliveryOverviewPayload {
     zoneName: string;
     isOnline: boolean;
     isApproved: boolean;
+    approvalStatus: string;
     totalDeliveries: number;
     rating: number;
   };
@@ -41,7 +53,7 @@ interface DeliveryOverviewPayload {
 }
 
 export const DeliveryPanelPage: React.FC = () => {
-  const { dbUser, lastRealtimeEvent, loginWithGoogle } = useAuth();
+  const { dbUser, lastRealtimeEvent, openAuthModal } = useAuth();
   const [selectedPartnerId, setSelectedPartnerId] = useState<number | undefined>(undefined);
   const [data, setData] = useState<DeliveryOverviewPayload | null>(null);
   const [error, setError] = useState('');
@@ -49,6 +61,8 @@ export const DeliveryPanelPage: React.FC = () => {
   const [tab, setTab] = useState<'available' | 'active' | 'earnings'>('available');
   const [otpInput, setOtpInput] = useState<Record<number, string>>({});
   const [actionMsg, setActionMsg] = useState('');
+  const [autoGps, setAutoGps] = useState(true);
+  const lastSentAtRef = useRef<number>(0);
 
   const loadData = useCallback(async () => {
     if (!dbUser) {
@@ -89,12 +103,51 @@ export const DeliveryPanelPage: React.FC = () => {
     }
   }, [lastRealtimeEvent, loadData]);
 
+  // Automatic GPS tracking strictly during an active delivery while online
+  const activeOrderId = data?.activeOrders[0]?.id;
+  const partnerId = data?.partner.id;
+  const partnerOnline = Boolean(data?.partner.isOnline && data?.partner.isApproved);
+
+  useEffect(() => {
+    if (!autoGps || !partnerOnline || !activeOrderId || !partnerId) return;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const now = Date.now();
+        if (now - lastSentAtRef.current < 8000) return;
+        lastSentAtRef.current = now;
+        void authFetch('/api/delivery-portal/location', {
+          method: 'POST',
+          body: JSON.stringify({
+            partnerId,
+            orderId: activeOrderId,
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            speedKmh: pos.coords.speed ? Math.round(pos.coords.speed * 3.6) : 24,
+          }),
+        });
+      },
+      () => undefined,
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 },
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [autoGps, partnerOnline, activeOrderId, partnerId]);
+
   const handleToggleOnline = async () => {
     if (!data) return;
-    await authFetch('/api/delivery-portal/toggle-online', {
+    setActionMsg('');
+    const res = await authFetch('/api/delivery-portal/toggle-online', {
       method: 'POST',
       body: JSON.stringify({ partnerId: data.partner.id, isOnline: !data.partner.isOnline }),
     });
+    const json = (await res.json()) as { error?: string };
+    if (!res.ok) {
+      setActionMsg(json.error || 'Could not update availability.');
+    }
     void loadData();
   };
 
@@ -109,8 +162,21 @@ export const DeliveryPanelPage: React.FC = () => {
     if (!res.ok) {
       setActionMsg(body.error || 'Order already claimed.');
     } else {
-      setActionMsg('Delivery claimed. Head to restaurant pickup!');
+      setActionMsg('Delivery claimed. Head to restaurant pickup! Live GPS active.');
       setTab('active');
+    }
+    void loadData();
+  };
+
+  const handleRejectOrder = async (orderId: number) => {
+    if (!data) return;
+    setActionMsg('');
+    const res = await authFetch(`/api/delivery-portal/orders/${orderId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ partnerId: data.partner.id, reason: 'Declined by delivery partner' }),
+    });
+    if (res.ok) {
+      setActionMsg('Delivery request declined and returned to pool.');
     }
     void loadData();
   };
@@ -133,7 +199,7 @@ export const DeliveryPanelPage: React.FC = () => {
     }
     setActionMsg(
       nextStatus === 'delivered'
-        ? 'Delivery completed & earnings credited!'
+        ? 'Delivery completed, earnings credited, and live GPS stopped automatically.'
         : `Order marked ${nextStatus.replaceAll('_', ' ')}.`,
     );
     void loadData();
@@ -147,7 +213,7 @@ export const DeliveryPanelPage: React.FC = () => {
     }
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
-        await authFetch('/api/delivery-portal/location', {
+        const res = await authFetch('/api/delivery-portal/location', {
           method: 'POST',
           body: JSON.stringify({
             partnerId: data.partner.id,
@@ -156,7 +222,12 @@ export const DeliveryPanelPage: React.FC = () => {
             lng: pos.coords.longitude,
           }),
         });
-        setActionMsg('Live GPS coordinates broadcast to customer & admin.');
+        if (res.ok) {
+          setActionMsg('Live GPS coordinates broadcast to customer & admin.');
+        } else {
+          const err = (await res.json()) as { error?: string };
+          setActionMsg(err.error || 'GPS broadcast blocked.');
+        }
       },
       () => setActionMsg('Location permission denied.'),
     );
@@ -171,10 +242,10 @@ export const DeliveryPanelPage: React.FC = () => {
         </p>
         <button
           type="button"
-          onClick={loginWithGoogle}
+          onClick={openAuthModal}
           className="mt-6 px-6 py-3 rounded-lg bg-[#071B3A] text-white text-sm font-bold cursor-pointer"
         >
-          Sign In with Google
+          Sign In to Delivery App
         </button>
       </div>
     );
@@ -214,7 +285,8 @@ export const DeliveryPanelPage: React.FC = () => {
       <div className="bg-[#071B3A] text-white rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <p className="text-xs text-[#12D9FF] font-semibold">
-            {partner.zoneName} · {partner.vehicleType} ({partner.vehicleNumber})
+            {partner.zoneName} · {partner.vehicleType} ({partner.vehicleNumber}) ·{' '}
+            {partner.isApproved ? 'Verified Rider' : `Status: ${partner.approvalStatus}`}
           </p>
           <h1 className="mt-1 font-display text-2xl font-bold">{partner.fullName}</h1>
           <p className="text-xs text-white/75">
@@ -239,12 +311,29 @@ export const DeliveryPanelPage: React.FC = () => {
           )}
           <button
             type="button"
+            disabled={!partner.isApproved}
             onClick={handleToggleOnline}
-            className={`min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-bold cursor-pointer ${
+            className={`min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50 ${
               partner.isOnline ? 'bg-[#12D9FF] text-[#071B3A]' : 'bg-white/15 text-white'
             }`}
           >
             {partner.isOnline ? 'Online · Ready for Orders' : 'Offline · Tap to Go Online'}
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              const res = await requestBrowserAlertPermission();
+              playOrderChime();
+              setActionMsg(
+                res === 'granted'
+                  ? 'Rider chime & desktop alerts active for new pickup requests.'
+                  : 'Rider audio chime enabled while console is open.',
+              );
+            }}
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-white/20 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Bell className="w-4 h-4 text-[#12D9FF]" />
+            Alerts
           </button>
           <button
             type="button"
@@ -253,6 +342,46 @@ export const DeliveryPanelPage: React.FC = () => {
           >
             <RefreshCw className="w-4 h-4" />
           </button>
+        </div>
+      </div>
+
+      {!partner.isApproved && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-900">
+          Your delivery partner application is currently {partner.approvalStatus}. Admin approval is
+          required before going online or claiming pickups.
+        </div>
+      )}
+
+      {/* GPS Privacy Notice & Auto-Sharing Status */}
+      <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-2 text-[#071B3A] font-medium">
+          <LocateFixed className="w-4 h-4 text-[#12D9FF]" />
+          {partnerOnline && activeOrders.length > 0 && autoGps ? (
+            <span>
+              Live GPS auto-sharing active for current order (stops automatically upon delivery/cancel).
+            </span>
+          ) : (
+            <span className="text-slate-600">
+              GPS tracking is idle. Location broadcasts only while fulfilling an active delivery.
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-4">
+          <label className="flex items-center gap-1.5 font-semibold text-[#071B3A] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoGps}
+              onChange={(e) => setAutoGps(e.target.checked)}
+            />
+            Auto-GPS during delivery
+          </label>
+          <Link
+            to="/support"
+            className="inline-flex items-center gap-1 font-semibold text-[#071B3A] underline"
+          >
+            <Headphones className="w-3.5 h-3.5" />
+            Dispatch Support
+          </Link>
         </div>
       </div>
 
@@ -315,7 +444,11 @@ export const DeliveryPanelPage: React.FC = () => {
       {/* TAB 1: AVAILABLE POOL */}
       {tab === 'available' && (
         <div className="space-y-4">
-          {availableOrders.length === 0 ? (
+          {!partnerOnline ? (
+            <div className="bg-white rounded-xl border border-slate-200 p-10 text-center text-sm text-slate-500">
+              Tap &ldquo;Offline · Tap to Go Online&rdquo; above to view available delivery requests.
+            </div>
+          ) : availableOrders.length === 0 ? (
             <div className="bg-white rounded-xl border border-slate-200 p-10 text-center text-sm text-slate-500">
               No unclaimed deliveries right now. Stay online to receive new pickups.
             </div>
@@ -328,6 +461,7 @@ export const DeliveryPanelPage: React.FC = () => {
                 <div className="space-y-1.5">
                   <p className="text-xs text-slate-500 tabular-nums">
                     {ord.orderNumber} · {ord.status.replaceAll('_', ' ')} · Est. Payout ₹50
+                    {ord.scheduledFor && ord.scheduledFor !== 'ASAP' ? ` · Slot: ${ord.scheduledFor}` : ''}
                   </p>
                   <h2 className="font-display text-lg font-bold text-[#071B3A]">
                     Pickup: {ord.restaurantName}
@@ -337,13 +471,23 @@ export const DeliveryPanelPage: React.FC = () => {
                     Drop: {ord.deliveryAddressText}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleClaimOrder(ord.id)}
-                  className="min-h-[48px] px-6 py-3 rounded-xl bg-[#12D9FF] text-[#071B3A] text-sm font-extrabold cursor-pointer shrink-0"
-                >
-                  Accept Delivery
-                </button>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleRejectOrder(ord.id)}
+                    className="min-h-[48px] inline-flex items-center justify-center gap-1 px-4 py-3 rounded-xl border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                    Reject
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleClaimOrder(ord.id)}
+                    className="min-h-[48px] px-6 py-3 rounded-xl bg-[#12D9FF] text-[#071B3A] text-sm font-extrabold cursor-pointer"
+                  >
+                    Accept Delivery
+                  </button>
+                </div>
               </div>
             ))
           )}
@@ -371,6 +515,7 @@ export const DeliveryPanelPage: React.FC = () => {
                     </p>
                     <p className="text-sm font-semibold text-[#071B3A] mt-1">
                       Drop: {ord.deliveryAddressText}
+                      {ord.scheduledFor && ord.scheduledFor !== 'ASAP' ? ` · Slot: ${ord.scheduledFor}` : ''}
                     </p>
                     {ord.paymentMethod === 'cod' && (
                       <p className="mt-1 text-sm font-bold text-amber-800 tabular-nums">
@@ -379,22 +524,42 @@ export const DeliveryPanelPage: React.FC = () => {
                     )}
                   </div>
 
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    {ord.restaurantPhone && (
+                      <a
+                        href={`tel:${ord.restaurantPhone}`}
+                        className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#071B3A]"
+                      >
+                        <Phone className="w-4 h-4" />
+                        Restaurant
+                      </a>
+                    )}
                     <a
                       href={`tel:${ord.contactPhone}`}
-                      className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#071B3A]"
+                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#071B3A]"
                     >
                       <Phone className="w-4 h-4" />
-                      Call Customer
+                      Customer
                     </a>
+                    {ord.restaurantLat && ord.restaurantLng && (
+                      <a
+                        href={`https://www.google.com/maps/dir/?api=1&destination=${ord.restaurantLat},${ord.restaurantLng}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#071B3A]"
+                      >
+                        <Navigation className="w-4 h-4" />
+                        Map to Kitchen
+                      </a>
+                    )}
                     <a
                       href={`https://www.google.com/maps/dir/?api=1&destination=${ord.deliveryLat},${ord.deliveryLng}`}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#071B3A]"
+                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#071B3A] text-white text-xs font-bold"
                     >
-                      <Navigation className="w-4 h-4" />
-                      Navigate
+                      <Navigation className="w-4 h-4 text-[#12D9FF]" />
+                      Map to Customer
                     </a>
                   </div>
                 </div>
@@ -406,17 +571,26 @@ export const DeliveryPanelPage: React.FC = () => {
                     className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#F5F7FA] border border-slate-200 text-xs font-bold text-[#071B3A] cursor-pointer"
                   >
                     <LocateFixed className="w-4 h-4" />
-                    Update Live GPS
+                    Send GPS Ping Now
                   </button>
 
                   {ord.status === 'delivery_partner_assigned' && (
-                    <button
-                      type="button"
-                      onClick={() => handleStatusUpdate(ord.id, 'picked_up')}
-                      className="min-h-[48px] flex-1 px-5 py-3 rounded-xl bg-[#071B3A] text-white text-sm font-bold cursor-pointer"
-                    >
-                      Confirm Food Pickup
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleRejectOrder(ord.id)}
+                        className="min-h-[48px] px-4 py-3 rounded-xl border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer"
+                      >
+                        Release Assignment
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleStatusUpdate(ord.id, 'picked_up')}
+                        className="min-h-[48px] flex-1 px-5 py-3 rounded-xl bg-[#071B3A] text-white text-sm font-bold cursor-pointer"
+                      >
+                        Confirm Food Pickup
+                      </button>
+                    </>
                   )}
 
                   {ord.status === 'picked_up' && (

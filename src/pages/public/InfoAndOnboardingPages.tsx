@@ -155,7 +155,7 @@ export const PartnerWithUsPage: React.FC = () => {
 };
 
 export const RestaurantRegistrationPage: React.FC = () => {
-  const { dbUser, loginWithGoogle } = useAuth();
+  const { dbUser, openAuthModal } = useAuth();
   const [apps, setApps] = useState<Array<{ id: number; restaurantName: string; status: string; rejectionReason: string }>>([]);
   const [form, setForm] = useState({
     restaurantName: '',
@@ -166,6 +166,8 @@ export const RestaurantRegistrationPage: React.FC = () => {
     city: 'Himatnagar',
     district: 'Sabarkantha',
     postalCode: '383001',
+    lat: '23.5969',
+    lng: '72.9630',
     category: 'Family Dining',
     cuisine: 'Gujarati',
     openingHours: '10:00 AM - 11:00 PM',
@@ -218,7 +220,7 @@ export const RestaurantRegistrationPage: React.FC = () => {
         </p>
         <button
           type="button"
-          onClick={loginWithGoogle}
+          onClick={openAuthModal}
           className="mt-6 px-6 py-3 rounded-lg bg-[#071B3A] text-white text-sm font-bold cursor-pointer"
         >
           Sign In to Apply
@@ -301,7 +303,7 @@ export const RestaurantRegistrationPage: React.FC = () => {
 };
 
 export const DeliveryRegistrationPage: React.FC = () => {
-  const { dbUser, loginWithGoogle } = useAuth();
+  const { dbUser, openAuthModal } = useAuth();
   const [existing, setExisting] = useState<Array<{ id: number; fullName: string; approvalStatus: string }>>([]);
   const [form, setForm] = useState({
     fullName: '',
@@ -360,7 +362,7 @@ export const DeliveryRegistrationPage: React.FC = () => {
         </p>
         <button
           type="button"
-          onClick={loginWithGoogle}
+          onClick={openAuthModal}
           className="mt-6 px-6 py-3 rounded-lg bg-[#071B3A] text-white text-sm font-bold cursor-pointer"
         >
           Sign In to Apply
@@ -428,7 +430,7 @@ export const DeliveryRegistrationPage: React.FC = () => {
 };
 
 export const SupportPage: React.FC = () => {
-  const { dbUser, loginWithGoogle } = useAuth();
+  const { dbUser, openAuthModal } = useAuth();
   const [tickets, setTickets] = useState<Array<{ id: number; subject: string; status: string; adminReply: string; createdAt: string }>>([]);
   const [subject, setSubject] = useState('');
   const [category, setCategory] = useState('Order Issue');
@@ -473,10 +475,10 @@ export const SupportPage: React.FC = () => {
           <p className="text-sm text-slate-600">Sign in to open or track support tickets.</p>
           <button
             type="button"
-            onClick={loginWithGoogle}
+            onClick={openAuthModal}
             className="mt-4 px-5 py-2.5 rounded-lg bg-[#071B3A] text-white text-xs font-bold cursor-pointer"
           >
-            Sign In with Google
+            Sign In / Create Account
           </button>
         </div>
       ) : (

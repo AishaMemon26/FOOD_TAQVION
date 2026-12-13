@@ -1,18 +1,30 @@
-# TAQVION FOOD — Automated Test Report
+# TAQVION FOOD — Automated Test & Live Verification Report
 
-## Executed Test Suite
-Command executed: `npx tsx --test tests/orderStateMachine.test.ts tests/securityAndPricing.test.ts`
+## Executed Automated Test Suite
+Command executed: `npx tsx --test tests/*.test.ts`
 
 ### Results
-- **Suites Executed**: 2 (`Order State Machine`, `Payment Signature & Pricing Integrity`)
-- **Total Tests**: 7
-- **Passed**: 7
+- **Suites Executed**: 3
+  1. `Order State Machine` (`tests/orderStateMachine.test.ts`)
+  2. `RBAC, Founder Governance & Isolation` (`tests/rbacAndIsolation.test.ts`)
+  3. `Payment Signature, Webhook Deduplication & Pricing Integrity` (`tests/securityAndPricing.test.ts`)
+- **Total Tests**: 14
+- **Passed**: 14
 - **Failed**: 0
 
 ### Verified Behaviors
-1. All 11 order lifecycle statuses are defined and enforced (`order_placed` through `delivered`, `cancelled`, `refund_processing`, `refunded`).
-2. Forward state transitions succeed while invalid backward/unauthorized status jumps are rejected.
-3. 4-digit delivery OTPs and `TAQ-*` order numbers match required format.
-4. Razorpay HMAC-SHA256 signature verification succeeds for authentic payloads and rejects tampered secrets.
-5. Server-side subtotal, coupon cap, 5% GST, and grand total math compute accurately.
-6. Subscription grace-period and expired-date detection logic evaluates accurately.
+1. All 11 order lifecycle statuses (`order_placed` through `delivered`, `cancelled`, `refund_processing`, `refunded`) and transition guards reject backward or unauthorized jumps.
+2. Unauthenticated requests return `401`; `requireFounder` blocks `customer`, `restaurant_owner`, `restaurant_staff`, `delivery_partner`, and regular `admin` with `403`.
+3. Cross-portal isolation prevents customers from accessing restaurant endpoints and prevents restaurant accounts from accessing delivery partner endpoints.
+4. Razorpay HMAC-SHA256 signatures validate using constant-time comparison and reject tampering/length mismatches; deterministic SHA-256 webhook event IDs prevent duplicate replay.
+5. Server-side subtotal, coupon cap, GST math, subscription grace-period/expiry evaluation, Himatnagar Haversine distances, cancellation window rules, and active-delivery-only GPS rules evaluate accurately.
+
+## Build, Typecheck & Live Server Checks
+- **Typecheck (`npm run lint` / `tsc --noEmit`)**: Passed (0 errors)
+- **Production Bundle (`npm run build` / `vite build`)**: Passed cleanly
+- **Live HTTP Endpoint Smoke Checks (`http://localhost:3000`)**:
+  - `GET /api/health` -> `200`
+  - `GET /api/catalog` -> `200`
+  - `POST /api/coupons/validate` -> `200`
+  - `GET /api/auth/me`, `/api/admin/overview`, `/api/restaurant-portal/overview`, `/api/delivery-portal/overview`, `POST /api/orders` (unauthenticated) -> `401`
+  - `POST /api/webhooks/razorpay` (without `RAZORPAY_WEBHOOK_SECRET` configured) -> fails closed (`503`)

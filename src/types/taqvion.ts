@@ -4,7 +4,8 @@ export type UserRole =
   | 'restaurant_staff'
   | 'delivery_partner'
   | 'admin'
-  | 'super_admin';
+  | 'super_admin'
+  | 'founder';
 
 export interface DbUser {
   id: number;
@@ -15,6 +16,10 @@ export interface DbUser {
   role: UserRole;
   avatarUrl: string;
   isActive: boolean;
+  isFounderVerified?: boolean;
+  mfaEnrolled?: boolean;
+  founderClaimedAt?: string | null;
+  loyaltyCoins?: number;
 }
 
 export interface CustomerAddress {
@@ -50,6 +55,7 @@ export interface Restaurant {
   openingHours: string;
   logoUrl: string;
   coverImageUrl: string;
+  photosJson?: string;
   rating: number;
   reviewCount: number;
   minOrderAmount: number;
@@ -61,7 +67,10 @@ export interface Restaurant {
   status: string;
   deliveryMode: string;
   fssaiNumber: string;
+  gstNumber?: string;
+  bankAccountMask?: string;
   commissionRate: number;
+  subscriptionStatus?: string;
 }
 
 export interface MenuVariant {
@@ -159,8 +168,12 @@ export interface OrderRecord {
   deliveryFeeInr: number;
   taxInr: number;
   discountInr: number;
+  coinsRedeemedInr?: number;
+  coinsEarned?: number;
   grandTotalInr: number;
   couponCode: string;
+  scheduledFor?: string;
+  upiReference?: string;
   deliveryAddressText: string;
   deliveryLat: number;
   deliveryLng: number;
@@ -170,6 +183,7 @@ export interface OrderRecord {
   estimatedMinutes: number;
   prepMinutes: number;
   cancellationReason: string;
+  deliveredAt?: string | null;
   createdAt: string;
   updatedAt: string;
   restaurantName?: string;

@@ -15,9 +15,13 @@ export const users = pgTable('users', {
   email: text('email').notNull(),
   fullName: text('full_name').notNull().default(''),
   phone: text('phone').notNull().default(''),
-  role: text('role').notNull().default('customer'), // customer | restaurant_owner | restaurant_staff | delivery_partner | admin | super_admin
+  role: text('role').notNull().default('customer'), // customer | restaurant_owner | restaurant_staff | delivery_partner | admin | super_admin | founder
   avatarUrl: text('avatar_url').notNull().default(''),
   isActive: boolean('is_active').notNull().default(true),
+  isFounderVerified: boolean('is_founder_verified').notNull().default(false),
+  mfaEnrolled: boolean('mfa_enrolled').notNull().default(false),
+  founderClaimedAt: timestamp('founder_claimed_at'),
+  loyaltyCoins: integer('loyalty_coins').notNull().default(100),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -90,6 +94,7 @@ export const restaurants = pgTable('restaurants', {
   openingHours: text('opening_hours').notNull().default('09:00 AM - 11:00 PM'),
   logoUrl: text('logo_url').notNull().default(''),
   coverImageUrl: text('cover_image_url').notNull().default(''),
+  photosJson: text('photos_json').notNull().default('[]'),
   rating: doublePrecision('rating').notNull().default(4.5),
   reviewCount: integer('review_count').notNull().default(0),
   minOrderAmount: integer('min_order_amount').notNull().default(120),
@@ -102,6 +107,7 @@ export const restaurants = pgTable('restaurants', {
   deliveryMode: text('delivery_mode').notNull().default('platform'), // platform | restaurant | both
   fssaiNumber: text('fssai_number').notNull().default(''),
   gstNumber: text('gst_number').notNull().default(''),
+  bankAccountMask: text('bank_account_mask').notNull().default(''),
   commissionRate: doublePrecision('commission_rate').notNull().default(0),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -161,6 +167,7 @@ export const restaurantSubscriptions = pgTable('restaurant_subscriptions', {
   graceEndDate: timestamp('grace_end_date').notNull(),
   autoRenew: boolean('auto_renew').notNull().default(true),
   amountInr: integer('amount_inr').notNull(),
+  reminderSentAt: timestamp('reminder_sent_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -245,6 +252,7 @@ export const deliveryPartners = pgTable('delivery_partners', {
   lastLocationAt: timestamp('last_location_at'),
   totalDeliveries: integer('total_deliveries').notNull().default(0),
   rating: doublePrecision('rating').notNull().default(4.8),
+  rejectedOrderIdsJson: text('rejected_order_ids_json').notNull().default('[]'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -269,8 +277,12 @@ export const orders = pgTable('orders', {
   deliveryFeeInr: integer('delivery_fee_inr').notNull().default(25),
   taxInr: integer('tax_inr').notNull().default(0),
   discountInr: integer('discount_inr').notNull().default(0),
+  coinsRedeemedInr: integer('coins_redeemed_inr').notNull().default(0),
+  coinsEarned: integer('coins_earned').notNull().default(0),
   grandTotalInr: integer('grand_total_inr').notNull(),
   couponCode: text('coupon_code').notNull().default(''),
+  scheduledFor: text('scheduled_for').notNull().default('ASAP'),
+  upiReference: text('upi_reference').notNull().default(''),
   deliveryAddressText: text('delivery_address_text').notNull(),
   deliveryLat: doublePrecision('delivery_lat').notNull().default(23.5969),
   deliveryLng: doublePrecision('delivery_lng').notNull().default(72.963),
@@ -280,6 +292,8 @@ export const orders = pgTable('orders', {
   estimatedMinutes: integer('estimated_minutes').notNull().default(35),
   prepMinutes: integer('prep_minutes').notNull().default(20),
   cancellationReason: text('cancellation_reason').notNull().default(''),
+  deliveredAt: timestamp('delivered_at'),
+  assignmentExpiresAt: timestamp('assignment_expires_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -421,6 +435,7 @@ export const reviews = pgTable('reviews', {
   comment: text('comment').notNull().default(''),
   restaurantReply: text('restaurant_reply').notNull().default(''),
   isFlagged: boolean('is_flagged').notNull().default(false),
+  flagReason: text('flag_reason').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

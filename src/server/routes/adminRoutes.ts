@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, inArray } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import {
   appSettings,
@@ -7,6 +7,7 @@ import {
   banners,
   coupons,
   cuisines,
+  deliveryLocations,
   deliveryPartners,
   deliveryZones,
   foodCategories,
@@ -24,12 +25,19 @@ import {
   supportTickets,
   users,
 } from '../../db/schema.ts';
-import { requireAuth, requireRoles, type AuthRequest } from '../../middleware/auth.ts';
+import {
+  FOUNDER_EMAIL,
+  isFounderPrivileged,
+  requireAuth,
+  requireFounder,
+  requireRoles,
+  type AuthRequest,
+} from '../../middleware/auth.ts';
 import { broadcastEvent } from '../realtime.ts';
 
 export const adminRoutes = Router();
 
-adminRoutes.use(requireAuth, requireRoles('admin', 'super_admin'));
+adminRoutes.use(requireAuth, requireRoles('admin', 'super_admin', 'founder'));
 
 async function logAdminAction(
   req: AuthRequest,
@@ -49,8 +57,12 @@ async function logAdminAction(
   });
 }
 
-adminRoutes.get('/overview', async (_req, res) => {
+adminRoutes.get('/overview', async (req: AuthRequest, res) => {
   try {
+    const fromParam = typeof req.query.from === 'string' && req.query.from ? new Date(req.query.from) : null;
+    const toParam = typeof req.query.to === 'string' && req.query.to ? new Date(req.query.to) : null;
+    const isFounder = isFounderPrivileged(req.dbUser!.role);
+
     const [
       allUsers,
       allRestaurants,
@@ -75,7 +87,7 @@ adminRoutes.get('/overview', async (_req, res) => {
       db.select().from(users).orderBy(desc(users.createdAt)),
       db.select().from(restaurants).orderBy(desc(restaurants.createdAt)),
       db.select().from(restaurantApplications).orderBy(desc(restaurantApplications.createdAt)),
-      db.select().from(orders).orderBy(desc(orders.createdAt)).limit(150),
+      db.select().from(orders).orderBy(desc(orders.createdAt)).limit(250),
       db.select().from(deliveryPartners).orderBy(desc(deliveryPartners.createdAt)),
       db.select().from(subscriptionPlans).orderBy(subscriptionPlans.priceInr),
       db.select().from(restaurantSubscriptions).orderBy(desc(restaurantSubscriptions.createdAt)),
@@ -85,20 +97,62 @@ adminRoutes.get('/overview', async (_req, res) => {
       db.select().from(banners).orderBy(banners.displayOrder),
       db.select().from(refunds).orderBy(desc(refunds.createdAt)),
       db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)),
-      db.select().from(reviews).orderBy(desc(reviews.createdAt)).limit(50),
-      db.select().from(payments).orderBy(desc(payments.createdAt)).limit(100),
-      db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(60),
+      db.select().from(reviews).orderBy(desc(reviews.createdAt)).limit(60),
+      db.select().from(payments).orderBy(desc(payments.createdAt)).limit(150),
+      isFounder
+        ? db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(100)
+        : Promise.resolve([]),
       db.select().from(foodCategories).orderBy(foodCategories.displayOrder),
       db.select().from(cuisines).orderBy(cuisines.displayOrder),
       db.select().from(appSettings),
     ]);
 
-    const todayStart = new Date();
+    const filteredOrders = allOrders.filter((o) => {
+      const created = new Date(o.createdAt);
+      if (fromParam && !Number.isNaN(fromParam.getTime()) && created < fromParam) return false;
+      if (toParam && !Number.isNaN(toParam.getTime())) {
+        const endOfDay = new Date(toParam);
+        endOfDay.setHours(23, 59, 59, 999);
+        if (created > endOfDay) return false;
+      }
+      return true;
+    });
+
+    const activeOrderIds = filteredOrders
+      .filter((o) => ['delivery_partner_assigned', 'picked_up', 'on_the_way'].includes(o.status))
+      .map((o) => o.id);
+    const activeLocations =
+      activeOrderIds.length > 0
+        ? await db
+            .select()
+            .from(deliveryLocations)
+            .where(inArray(deliveryLocations.orderId, activeOrderIds))
+            .orderBy(desc(deliveryLocations.recordedAt))
+            .limit(40)
+        : [];
+
+    const now = new Date();
+    const todayStart = new Date(now);
     todayStart.setHours(0, 0, 0, 0);
-    const todayOrders = allOrders.filter((o) => new Date(o.createdAt) >= todayStart);
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+
+    const todayOrders = filteredOrders.filter((o) => new Date(o.createdAt) >= todayStart);
     const subscriptionRevenueInr = allSubPayments
       .filter((p) => p.paymentStatus === 'paid')
       .reduce((sum, p) => sum + p.amountInr, 0);
+
+    const monthlySubRevenueInr = allSubPayments
+      .filter((p) => p.paymentStatus === 'paid' && p.paidAt && new Date(p.paidAt) >= monthStart)
+      .reduce((sum, p) => sum + p.amountInr, 0);
+
+    const monthlyOrderGmvInr = filteredOrders
+      .filter(
+        (o) =>
+          o.status !== 'cancelled' &&
+          o.status !== 'refunded' &&
+          new Date(o.createdAt) >= monthStart,
+      )
+      .reduce((sum, o) => sum + o.grandTotalInr, 0);
 
     const kpis = {
       totalCustomers: allUsers.filter((u) => u.role === 'customer').length,
@@ -107,28 +161,52 @@ adminRoutes.get('/overview', async (_req, res) => {
       pendingApplications:
         allApplications.filter((a) => ['submitted', 'under_review'].includes(a.status)).length +
         allPartners.filter((p) => p.approvalStatus === 'pending').length,
-      totalOrders: allOrders.length,
+      totalOrders: filteredOrders.length,
       todayOrders: todayOrders.length,
-      completedOrders: allOrders.filter((o) => o.status === 'delivered').length,
-      cancelledOrders: allOrders.filter((o) => o.status === 'cancelled').length,
+      completedOrders: filteredOrders.filter((o) => o.status === 'delivered').length,
+      cancelledOrders: filteredOrders.filter((o) => o.status === 'cancelled').length,
       totalPartners: allPartners.length,
       activePartners: allPartners.filter((p) => p.isApproved && p.isOnline).length,
       subscriptionRevenueInr,
+      monthlyRevenueInr: monthlySubRevenueInr + monthlyOrderGmvInr,
+      monthlyOrderGmvInr,
+      monthlySubRevenueInr,
+      overdueSubscriptions: allSubscriptions.filter(
+        (s) =>
+          s.status === 'expired' ||
+          s.status === 'grace_period' ||
+          ['overdue', 'unpaid'].includes(s.paymentStatus),
+      ).length,
       pendingSubscriptions: allSubscriptions.filter((s) =>
         ['overdue', 'unpaid', 'pending'].includes(s.paymentStatus),
       ).length,
-      orderGrossVolumeInr: allOrders
-        .filter((o) => o.status !== 'cancelled')
+      paymentFailures: allPayments.filter((p) => p.status === 'failed').length,
+      openComplaints: allTickets.filter((t) => ['open', 'in_progress'].includes(t.status)).length,
+      orderGrossVolumeInr: filteredOrders
+        .filter((o) => o.status !== 'cancelled' && o.status !== 'refunded')
         .reduce((sum, o) => sum + o.grandTotalInr, 0),
     };
 
     res.json({
+      isFounder,
+      securityStatus: {
+        founderEmail: FOUNDER_EMAIL,
+        founderVerified: Boolean(req.dbUser!.isFounderVerified),
+        mfaEnrolled: Boolean(req.dbUser!.mfaEnrolled),
+        founderClaimedAt: req.dbUser!.founderClaimedAt,
+        razorpayConfigured: Boolean(process.env['RAZORPAY_KEY_ID'] && process.env['RAZORPAY_KEY_SECRET']),
+        webhookSecretConfigured: Boolean(process.env['RAZORPAY_WEBHOOK_SECRET']),
+        instantUpiFallbackActive: !Boolean(
+          process.env['RAZORPAY_KEY_ID'] && process.env['RAZORPAY_KEY_SECRET'],
+        ),
+      },
       kpis,
       users: allUsers,
       restaurants: allRestaurants,
       applications: allApplications,
-      orders: allOrders,
+      orders: filteredOrders,
       deliveryPartners: allPartners,
+      activeLocations,
       subscriptionPlans: allPlans,
       subscriptions: allSubscriptions,
       subscriptionPayments: allSubPayments,
@@ -148,6 +226,34 @@ adminRoutes.get('/overview', async (_req, res) => {
     console.error('Admin overview failed:', error);
     res.status(500).json({ error: 'Unable to load admin console.' });
   }
+});
+
+// Founder-only Security Status Endpoint
+adminRoutes.get('/security-status', requireFounder, async (req: AuthRequest, res) => {
+  const verifiedFounders = await db
+    .select({
+      id: users.id,
+      email: users.email,
+      role: users.role,
+      isFounderVerified: users.isFounderVerified,
+      mfaEnrolled: users.mfaEnrolled,
+      founderClaimedAt: users.founderClaimedAt,
+    })
+    .from(users)
+    .where(eq(users.isFounderVerified, true));
+
+  res.json({
+    founderEmailPolicy: FOUNDER_EMAIL,
+    currentActorRole: req.dbUser!.role,
+    verifiedFounders,
+    integrations: {
+      razorpayLiveConfigured: Boolean(process.env['RAZORPAY_KEY_ID'] && process.env['RAZORPAY_KEY_SECRET']),
+      razorpayWebhookConfigured: Boolean(process.env['RAZORPAY_WEBHOOK_SECRET']),
+      googleMapsConfigured: Boolean(process.env['VITE_GOOGLE_MAPS_API_KEY']),
+      fcmConfigured: Boolean(process.env['FCM_SERVER_KEY']),
+      whatsappConfigured: Boolean(process.env['WHATSAPP_API_TOKEN']),
+    },
+  });
 });
 
 // Approve / Reject Restaurant Application
@@ -172,24 +278,34 @@ adminRoutes.post('/applications/:id/review', async (req: AuthRequest, res) => {
     const app = rows[0];
 
     if (decision === 'rejected') {
+      const reasonText = rejectionReason?.trim() || 'Incomplete verification documents';
       await db
         .update(restaurantApplications)
         .set({
           status: 'rejected',
-          rejectionReason: rejectionReason?.trim() || 'Incomplete verification documents',
+          rejectionReason: reasonText,
           reviewedByUserId: req.dbUser!.id,
           reviewedAt: new Date(),
           updatedAt: new Date(),
         })
         .where(eq(restaurantApplications.id, appId));
+      if (app.applicantUserId) {
+        await db.insert(notifications).values({
+          userId: app.applicantUserId,
+          targetRole: 'customer',
+          title: `Application Update: ${app.restaurantName}`,
+          body: `Application rejected: ${reasonText}`,
+          type: 'onboarding',
+          referenceId: String(appId),
+        });
+      }
       await logAdminAction(req, 'reject_restaurant_application', 'restaurant_application', appId, {
-        reason: rejectionReason,
+        reason: reasonText,
       });
       res.json({ ok: true, status: 'rejected' });
       return;
     }
 
-    // Approve & provision restaurant + owner role + subscription
     const result = await db.transaction(async (tx) => {
       await tx
         .update(restaurantApplications)
@@ -245,6 +361,7 @@ adminRoutes.post('/applications/:id/review', async (req: AuthRequest, res) => {
           status: 'approved',
           deliveryMode: 'platform',
           fssaiNumber: app.fssaiNumber,
+          bankAccountMask: app.bankAccountMask,
           commissionRate: 0,
         })
         .returning();
@@ -267,6 +384,17 @@ adminRoutes.post('/applications/:id/review', async (req: AuthRequest, res) => {
           expiryDate,
           graceEndDate,
           amountInr: plan.priceInr,
+        });
+      }
+
+      if (app.applicantUserId) {
+        await tx.insert(notifications).values({
+          userId: app.applicantUserId,
+          targetRole: 'restaurant_owner',
+          title: `${app.restaurantName} Approved!`,
+          body: 'Your restaurant partner portal is now active on TAQVION FOOD.',
+          type: 'onboarding',
+          referenceId: String(newRest.id),
         });
       }
 
@@ -296,11 +424,29 @@ adminRoutes.post('/restaurants', async (req: AuthRequest, res) => {
       return;
     }
 
+    let ownerUserId: number | null = body.ownerUserId ? Number(body.ownerUserId) : null;
+    if (!ownerUserId && typeof body.ownerEmail === 'string' && body.ownerEmail.trim()) {
+      const matched = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, body.ownerEmail.trim().toLowerCase()))
+        .limit(1);
+      if (matched.length > 0) {
+        ownerUserId = matched[0].id;
+        if (matched[0].role === 'customer') {
+          await db
+            .update(users)
+            .set({ role: 'restaurant_owner', updatedAt: new Date() })
+            .where(eq(users.id, matched[0].id));
+        }
+      }
+    }
+
     const slug = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString().slice(-4)}`;
     const [created] = await db
       .insert(restaurants)
       .values({
-        ownerUserId: body.ownerUserId ? Number(body.ownerUserId) : null,
+        ownerUserId,
         name,
         slug,
         description: String(body.description ?? '').trim(),
@@ -327,7 +473,7 @@ adminRoutes.post('/restaurants', async (req: AuthRequest, res) => {
       })
       .returning();
 
-    await logAdminAction(req, 'create_restaurant', 'restaurant', created.id, { name });
+    await logAdminAction(req, 'create_restaurant', 'restaurant', created.id, { name, ownerUserId });
     res.status(201).json({ restaurant: created });
   } catch (error) {
     console.error('Manual restaurant create failed:', error);
@@ -346,6 +492,33 @@ adminRoutes.patch('/restaurants/:id', async (req: AuthRequest, res) => {
     }
     const r = existing[0];
     const nextStatus = typeof body.status === 'string' ? body.status : r.status;
+
+    let resolvedOwnerId = body.ownerUserId ? Number(body.ownerUserId) : r.ownerUserId;
+    if (typeof body.ownerEmail === 'string' && body.ownerEmail.trim()) {
+      const matched = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, body.ownerEmail.trim().toLowerCase()))
+        .limit(1);
+      if (matched.length === 0) {
+        res.status(404).json({ error: `No registered user found with email ${body.ownerEmail}` });
+        return;
+      }
+      resolvedOwnerId = matched[0].id;
+      if (matched[0].role === 'customer') {
+        await db
+          .update(users)
+          .set({ role: 'restaurant_owner', updatedAt: new Date() })
+          .where(eq(users.id, matched[0].id));
+      }
+    }
+
+    // Only Founder/Super Admin may adjust platform commission rates on a restaurant
+    const nextCommission =
+      body.commissionRate !== undefined && isFounderPrivileged(req.dbUser!.role)
+        ? Number(body.commissionRate)
+        : r.commissionRate;
+
     const updated = await db
       .update(restaurants)
       .set({
@@ -353,15 +526,17 @@ adminRoutes.patch('/restaurants/:id', async (req: AuthRequest, res) => {
         isApproved: nextStatus === 'approved',
         isOpen: body.isOpen !== undefined ? Boolean(body.isOpen) : nextStatus === 'approved' ? r.isOpen : false,
         deliveryMode: typeof body.deliveryMode === 'string' ? body.deliveryMode : r.deliveryMode,
-        commissionRate:
-          body.commissionRate !== undefined ? Number(body.commissionRate) : r.commissionRate,
-        ownerUserId: body.ownerUserId ? Number(body.ownerUserId) : r.ownerUserId,
+        commissionRate: nextCommission,
+        ownerUserId: resolvedOwnerId,
         updatedAt: new Date(),
       })
       .where(eq(restaurants.id, id))
       .returning();
 
-    await logAdminAction(req, 'update_restaurant', 'restaurant', id, body);
+    await logAdminAction(req, 'update_restaurant', 'restaurant', id, {
+      status: nextStatus,
+      ownerUserId: resolvedOwnerId,
+    });
     res.json({ restaurant: updated[0] });
   } catch (error) {
     console.error('Update restaurant failed:', error);
@@ -373,7 +548,10 @@ adminRoutes.patch('/restaurants/:id', async (req: AuthRequest, res) => {
 adminRoutes.post('/delivery-partners/:id/review', async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
-    const { decision } = req.body as { decision?: 'approved' | 'rejected' | 'suspended' };
+    const { decision, reason } = req.body as {
+      decision?: 'approved' | 'rejected' | 'suspended';
+      reason?: string;
+    };
     const found = await db.select().from(deliveryPartners).where(eq(deliveryPartners.id, id)).limit(1);
     if (found.length === 0) {
       res.status(404).json({ error: 'Partner not found.' });
@@ -402,8 +580,23 @@ adminRoutes.post('/delivery-partners/:id/review', async (req: AuthRequest, res) 
       }
     }
 
+    if (partner.userId) {
+      await db.insert(notifications).values({
+        userId: partner.userId,
+        targetRole: nextStatus === 'approved' ? 'delivery_partner' : 'customer',
+        title: `Delivery Partner Status: ${nextStatus.toUpperCase()}`,
+        body:
+          nextStatus === 'approved'
+            ? 'Your delivery partner profile is approved. You can now go online.'
+            : reason?.trim() || `Your delivery partner profile status changed to ${nextStatus}.`,
+        type: 'onboarding',
+        referenceId: String(id),
+      });
+    }
+
     await logAdminAction(req, `partner_${nextStatus}`, 'delivery_partner', id, {
       fullName: partner.fullName,
+      reason: reason ?? '',
     });
     res.json({ partner: updated });
   } catch (error) {
@@ -429,6 +622,11 @@ adminRoutes.post('/orders/:id/assign-partner', async (req: AuthRequest, res) => 
 
     const ord = ordRows[0];
     const partner = partnerRows[0];
+    if (!partner.isApproved) {
+      res.status(400).json({ error: 'Cannot assign unapproved delivery partner.' });
+      return;
+    }
+
     const nextStatus = ['order_placed', 'restaurant_accepted', 'preparing', 'ready_for_pickup'].includes(
       ord.status,
     )
@@ -457,7 +655,7 @@ adminRoutes.post('/orders/:id/assign-partner', async (req: AuthRequest, res) => 
 
     await logAdminAction(req, 'manual_assign_delivery', 'order', orderId, { partnerId });
     broadcastEvent(
-      [`order:${orderId}`, `user:${ord.customerUserId}`, 'role:delivery_partner'],
+      [`order:${orderId}`, `user:${ord.customerUserId}`, 'role:delivery_partner', 'role:founder'],
       'partner:assigned',
       { orderId, partnerId, partnerName: partner.fullName },
     );
@@ -469,8 +667,8 @@ adminRoutes.post('/orders/:id/assign-partner', async (req: AuthRequest, res) => 
   }
 });
 
-// Subscription Plans, Payments & Expiry Checks
-adminRoutes.post('/subscriptions/plans', async (req: AuthRequest, res) => {
+// Subscription Plans, Payments, Reminders & Expiry Checks (Founder-exclusive pricing & plans)
+adminRoutes.post('/subscriptions/plans', requireFounder, async (req: AuthRequest, res) => {
   try {
     const body = req.body as {
       name?: string;
@@ -498,6 +696,7 @@ adminRoutes.post('/subscriptions/plans', async (req: AuthRequest, res) => {
 
     await logAdminAction(req, 'create_subscription_plan', 'subscription_plan', plan.id, {
       name: plan.name,
+      priceInr: plan.priceInr,
     });
     res.status(201).json({ plan });
   } catch (error) {
@@ -506,7 +705,40 @@ adminRoutes.post('/subscriptions/plans', async (req: AuthRequest, res) => {
   }
 });
 
-adminRoutes.post('/subscriptions/:id/verify-payment', async (req: AuthRequest, res) => {
+adminRoutes.patch('/subscriptions/plans/:id', requireFounder, async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    const existing = await db.select().from(subscriptionPlans).where(eq(subscriptionPlans.id, id)).limit(1);
+    if (existing.length === 0) {
+      res.status(404).json({ error: 'Plan not found.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const [updated] = await db
+      .update(subscriptionPlans)
+      .set({
+        name: typeof body.name === 'string' ? body.name.trim() : existing[0].name,
+        priceInr: body.priceInr !== undefined ? Number(body.priceInr) : existing[0].priceInr,
+        durationDays:
+          body.durationDays !== undefined ? Number(body.durationDays) : existing[0].durationDays,
+        gracePeriodDays:
+          body.gracePeriodDays !== undefined
+            ? Number(body.gracePeriodDays)
+            : existing[0].gracePeriodDays,
+        isActive: body.isActive !== undefined ? Boolean(body.isActive) : existing[0].isActive,
+      })
+      .where(eq(subscriptionPlans.id, id))
+      .returning();
+
+    await logAdminAction(req, 'update_subscription_plan', 'subscription_plan', id, body);
+    res.json({ plan: updated });
+  } catch (error) {
+    console.error('Update plan failed:', error);
+    res.status(500).json({ error: 'Unable to update subscription plan.' });
+  }
+});
+
+adminRoutes.post('/subscriptions/:id/verify-payment', requireFounder, async (req: AuthRequest, res) => {
   try {
     const subId = Number(req.params.id);
     const { paymentMethod, notes } = req.body as { paymentMethod?: string; notes?: string };
@@ -551,7 +783,7 @@ adminRoutes.post('/subscriptions/:id/verify-payment', async (req: AuthRequest, r
         paymentStatus: 'paid',
         receiptNumber: `TAQ-SUB-${Date.now().toString().slice(-6)}`,
         verifiedByUserId: req.dbUser!.id,
-        notes: notes?.trim() || 'Verified by Super Admin',
+        notes: notes?.trim() || 'Verified by TAQVION Founder',
         paidAt: now,
       });
 
@@ -568,6 +800,48 @@ adminRoutes.post('/subscriptions/:id/verify-payment', async (req: AuthRequest, r
   } catch (error) {
     console.error('Verify subscription payment failed:', error);
     res.status(500).json({ error: 'Unable to verify subscription payment.' });
+  }
+});
+
+adminRoutes.post('/subscriptions/:id/send-reminder', async (req: AuthRequest, res) => {
+  try {
+    const subId = Number(req.params.id);
+    const rows = await db
+      .select()
+      .from(restaurantSubscriptions)
+      .where(eq(restaurantSubscriptions.id, subId))
+      .limit(1);
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'Subscription not found.' });
+      return;
+    }
+    const sub = rows[0];
+    const restRows = await db.select().from(restaurants).where(eq(restaurants.id, sub.restaurantId)).limit(1);
+    const rest = restRows[0];
+
+    await db
+      .update(restaurantSubscriptions)
+      .set({ reminderSentAt: new Date(), updatedAt: new Date() })
+      .where(eq(restaurantSubscriptions.id, subId));
+
+    if (rest?.ownerUserId) {
+      await db.insert(notifications).values({
+        userId: rest.ownerUserId,
+        targetRole: 'restaurant_owner',
+        title: 'Subscription Renewal Reminder',
+        body: `Your TAQVION subscription (₹${sub.amountInr}) is due on ${new Date(sub.expiryDate).toLocaleDateString('en-IN')}. Renew to avoid ordering pause.`,
+        type: 'billing',
+        referenceId: String(subId),
+      });
+    }
+
+    await logAdminAction(req, 'send_subscription_reminder', 'restaurant_subscription', subId, {
+      restaurantId: sub.restaurantId,
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Send reminder failed:', error);
+    res.status(500).json({ error: 'Unable to send reminder.' });
   }
 });
 
@@ -608,8 +882,8 @@ adminRoutes.post('/subscriptions/check-expiries', async (req: AuthRequest, res) 
   }
 });
 
-// Refunds & Tickets & COD Reconciliation
-adminRoutes.post('/refunds/:id/process', async (req: AuthRequest, res) => {
+// Refunds (Founder-exclusive financial approval)
+adminRoutes.post('/refunds/:id/process', requireFounder, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
     const { decision } = req.body as { decision?: 'refunded' | 'rejected' };
@@ -681,7 +955,7 @@ adminRoutes.post('/tickets/:id/reply', async (req: AuthRequest, res) => {
   res.json({ ok: true });
 });
 
-// Coupons, Zones, Banners, Settings, User Roles
+// Coupons, Zones, Banners, Categories, Cuisines
 adminRoutes.post('/coupons', async (req: AuthRequest, res) => {
   try {
     const body = req.body as Record<string, unknown>;
@@ -714,6 +988,7 @@ adminRoutes.post('/coupons', async (req: AuthRequest, res) => {
 adminRoutes.delete('/coupons/:id', async (req: AuthRequest, res) => {
   const id = Number(req.params.id);
   await db.delete(coupons).where(eq(coupons.id, id));
+  await logAdminAction(req, 'delete_coupon', 'coupon', id, {});
   res.json({ ok: true });
 });
 
@@ -737,7 +1012,67 @@ adminRoutes.post('/zones', async (req: AuthRequest, res) => {
   res.status(201).json({ zone: created });
 });
 
-adminRoutes.patch('/settings', async (req: AuthRequest, res) => {
+adminRoutes.post('/banners', requireFounder, async (req: AuthRequest, res) => {
+  const body = req.body as Record<string, unknown>;
+  const title = String(body.title ?? '').trim();
+  if (!title) {
+    res.status(400).json({ error: 'Banner title required.' });
+    return;
+  }
+  const [created] = await db
+    .insert(banners)
+    .values({
+      title,
+      subtitle: String(body.subtitle ?? '').trim(),
+      ctaText: String(body.ctaText ?? 'Explore Offers').trim(),
+      ctaLink: String(body.ctaLink ?? '/restaurants').trim(),
+      imageUrl: String(body.imageUrl ?? '/src/assets/images/hero_taqvion_feast_1797004637114.jpg').trim(),
+      placement: String(body.placement ?? 'homepage').trim(),
+    })
+    .returning();
+  await logAdminAction(req, 'create_banner', 'banner', created.id, { title });
+  res.status(201).json({ banner: created });
+});
+
+adminRoutes.delete('/banners/:id', requireFounder, async (req: AuthRequest, res) => {
+  const id = Number(req.params.id);
+  await db.delete(banners).where(eq(banners.id, id));
+  await logAdminAction(req, 'delete_banner', 'banner', id, {});
+  res.json({ ok: true });
+});
+
+adminRoutes.post('/categories', requireFounder, async (req: AuthRequest, res) => {
+  const name = String((req.body as { name?: string }).name ?? '').trim();
+  if (!name) {
+    res.status(400).json({ error: 'Category name required.' });
+    return;
+  }
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  const [created] = await db
+    .insert(foodCategories)
+    .values({ name, slug, displayOrder: 10 })
+    .returning();
+  await logAdminAction(req, 'create_category', 'food_category', created.id, { name });
+  res.status(201).json({ category: created });
+});
+
+adminRoutes.post('/cuisines', requireFounder, async (req: AuthRequest, res) => {
+  const name = String((req.body as { name?: string }).name ?? '').trim();
+  if (!name) {
+    res.status(400).json({ error: 'Cuisine name required.' });
+    return;
+  }
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  const [created] = await db
+    .insert(cuisines)
+    .values({ name, slug, displayOrder: 10 })
+    .returning();
+  await logAdminAction(req, 'create_cuisine', 'cuisine', created.id, { name });
+  res.status(201).json({ cuisine: created });
+});
+
+// Global Settings & User Roles (Founder-exclusive governance)
+adminRoutes.patch('/settings', requireFounder, async (req: AuthRequest, res) => {
   const updates = req.body as Record<string, string>;
   for (const [key, value] of Object.entries(updates)) {
     await db
@@ -752,7 +1087,7 @@ adminRoutes.patch('/settings', async (req: AuthRequest, res) => {
   res.json({ ok: true });
 });
 
-adminRoutes.post('/users/:id/role', requireRoles('super_admin'), async (req: AuthRequest, res) => {
+adminRoutes.post('/users/:id/role', requireFounder, async (req: AuthRequest, res) => {
   const targetUserId = Number(req.params.id);
   const { role, isActive } = req.body as { role?: string; isActive?: boolean };
   const existing = await db.select().from(users).where(eq(users.id, targetUserId)).limit(1);
@@ -760,11 +1095,35 @@ adminRoutes.post('/users/:id/role', requireRoles('super_admin'), async (req: Aut
     res.status(404).json({ error: 'User not found.' });
     return;
   }
+
+  const target = existing[0];
+  // Protect the verified Founder identity from accidental role stripping or suspension
+  if (target.isFounderVerified && (role && role !== 'founder' && role !== 'super_admin' || isActive === false)) {
+    res.status(403).json({
+      error: 'Cannot demote or deactivate the verified Founder account.',
+    });
+    return;
+  }
+
+  const allowedRoles = [
+    'customer',
+    'restaurant_owner',
+    'restaurant_staff',
+    'delivery_partner',
+    'admin',
+    'super_admin',
+    'founder',
+  ];
+  if (role && !allowedRoles.includes(role)) {
+    res.status(400).json({ error: 'Invalid role value.' });
+    return;
+  }
+
   const [updated] = await db
     .update(users)
     .set({
-      role: role || existing[0].role,
-      isActive: isActive !== undefined ? Boolean(isActive) : existing[0].isActive,
+      role: role || target.role,
+      isActive: isActive !== undefined ? Boolean(isActive) : target.isActive,
       updatedAt: new Date(),
     })
     .where(eq(users.id, targetUserId))

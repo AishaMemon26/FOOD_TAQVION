@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, Heart, Minus, Plus, ShoppingBag, Star, X } from 'lucide-react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { ArrowLeft, Check, Heart, Minus, Plus, Share2, ShoppingBag, Star, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useCart } from '../../context/CartContext.tsx';
 import { authFetch } from '../../lib/firebase.ts';
@@ -18,16 +18,19 @@ interface ReviewItem {
 
 export const RestaurantDetailPage: React.FC = () => {
   const { slug } = useParams<{ slug: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const { dbUser, favoriteRestaurantIds, refreshUser, loginWithGoogle } = useAuth();
-  const { items: cartItems, restaurantId: cartRestId, restaurantName: cartRestName, addItem, subtotalInr, totalCount } = useCart();
+  const { items: cartItems, restaurantId: cartRestId, restaurantName: cartRestName, addItem, clearCart, subtotalInr, totalCount } = useCart();
 
   const [restaurant, setRestaurant] = useState<Restaurant | null>(null);
   const [menu, setMenu] = useState<MenuItem[]>([]);
   const [reviews, setReviews] = useState<ReviewItem[]>([]);
+  const [cashbackPercent, setCashbackPercent] = useState(5);
   const [loading, setLoading] = useState(true);
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [vegOnly, setVegOnly] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
 
   // Customization modal state
   const [customizingItem, setCustomizingItem] = useState<MenuItem | null>(null);
@@ -42,14 +45,65 @@ export const RestaurantDetailPage: React.FC = () => {
     setLoading(true);
     fetch(`/api/restaurants/${slug}`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Not found'))))
-      .then((data: { restaurant: Restaurant; menuItems: MenuItem[]; reviews: ReviewItem[] }) => {
+      .then((data: {
+        restaurant: Restaurant;
+        menuItems: MenuItem[];
+        reviews: ReviewItem[];
+        rewardsConfig?: { cashbackPercent: number };
+      }) => {
         setRestaurant(data.restaurant);
         setMenu(data.menuItems ?? []);
         setReviews(data.reviews ?? []);
+        if (data.rewardsConfig?.cashbackPercent) {
+          setCashbackPercent(data.rewardsConfig.cashbackPercent);
+        }
         setLoading(false);
       })
       .catch(() => setLoading(false));
   }, [slug]);
+
+  // Support Group / Shared Cart URL (?shareCart=base64Json)
+  useEffect(() => {
+    const encoded = searchParams.get('shareCart');
+    if (!encoded || !restaurant || menu.length === 0) return;
+    try {
+      const parsed = JSON.parse(atob(encoded)) as Array<{ id: number; qty: number; variant?: string }>;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        clearCart();
+        const menuMap = new Map(menu.map((m) => [m.id, m]));
+        for (const entry of parsed) {
+          const item = menuMap.get(Number(entry.id));
+          if (!item || !item.isAvailable || item.isSoldOut) continue;
+          const variants = parseVariants(item.variantsJson);
+          const matchedVariant = variants.find((v) => v.name === entry.variant);
+          addItem(
+            {
+              cartLineId: `${item.id}:${matchedVariant?.name ?? ''}:`,
+              menuItemId: item.id,
+              restaurantId: restaurant.id,
+              restaurantName: restaurant.name,
+              name: item.name,
+              basePriceInr: item.discountPriceInr ?? item.priceInr,
+              variantName: matchedVariant?.name ?? '',
+              variantDeltaInr: matchedVariant?.deltaInr ?? 0,
+              addons: [],
+              quantity: Math.max(1, Math.min(20, Number(entry.qty || 1))),
+              specialNotes: '',
+              isVeg: item.isVeg,
+              imageUrl: item.imageUrl,
+            },
+            true,
+          );
+        }
+      }
+    } catch {
+      // ignore malformed shared cart link
+    } finally {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('shareCart');
+      setSearchParams(nextParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams, restaurant, menu, clearCart, addItem]);
 
   const categories = useMemo(() => {
     return ['All', ...Array.from(new Set(menu.map((m) => m.categoryName)))];
@@ -120,6 +174,24 @@ export const RestaurantDetailPage: React.FC = () => {
     setCustomizingItem(null);
   };
 
+  const handleShareCart = async () => {
+    if (!restaurant || cartItems.length === 0) return;
+    const compact = cartItems.map((ci) => ({
+      id: ci.menuItemId,
+      qty: ci.quantity,
+      variant: ci.variantName,
+    }));
+    const token = btoa(JSON.stringify(compact));
+    const url = `${window.location.origin}/restaurants/${restaurant.slug}?shareCart=${encodeURIComponent(token)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setShareCopied(true);
+      setTimeout(() => setShareCopied(false), 2500);
+    } catch {
+      // ignore if clipboard restricted
+    }
+  };
+
   const handleToggleFavorite = async () => {
     if (!restaurant) return;
     if (!dbUser) {
@@ -153,6 +225,14 @@ export const RestaurantDetailPage: React.FC = () => {
   }
 
   const isFav = favoriteRestaurantIds.includes(restaurant.id);
+  const galleryPhotos = (() => {
+    try {
+      const arr = JSON.parse(restaurant.photosJson || '[]') as string[];
+      return Array.isArray(arr) ? arr.filter(Boolean) : [];
+    } catch {
+      return [];
+    }
+  })();
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8">
@@ -172,20 +252,31 @@ export const RestaurantDetailPage: React.FC = () => {
         <div className="lg:col-span-7 p-6 flex flex-col justify-between">
           <div>
             <div className="flex items-start justify-between gap-4">
-              <div>
-                <p className="text-xs font-medium text-slate-500">
-                  {restaurant.cuisine} · {restaurant.category} · {restaurant.city}, {restaurant.district}
-                </p>
-                <h1 className="mt-1 font-display text-2xl sm:text-3xl font-bold text-[#071B3A]">
-                  {restaurant.name}
-                </h1>
+              <div className="flex items-center gap-3.5">
+                {restaurant.logoUrl && (
+                  <div className="w-14 h-14 rounded-xl overflow-hidden border border-slate-200 bg-slate-50 shrink-0">
+                    <SafeFoodImage
+                      src={restaurant.logoUrl}
+                      alt={`${restaurant.name} logo`}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                )}
+                <div>
+                  <p className="text-xs font-medium text-slate-500">
+                    {restaurant.cuisine} · {restaurant.category} · {restaurant.city}, {restaurant.district}
+                  </p>
+                  <h1 className="mt-1 font-display text-2xl sm:text-3xl font-bold text-[#071B3A]">
+                    {restaurant.name}
+                  </h1>
+                </div>
               </div>
 
               <button
                 type="button"
                 onClick={handleToggleFavorite}
                 aria-label={isFav ? 'Remove from favorites' : 'Save restaurant to favorites'}
-                className="min-h-[44px] min-w-[44px] rounded-lg border border-slate-200 inline-flex items-center justify-center hover:bg-slate-50 cursor-pointer"
+                className="min-h-[44px] min-w-[44px] rounded-lg border border-slate-200 inline-flex items-center justify-center hover:bg-slate-50 cursor-pointer shrink-0"
               >
                 <Heart
                   className={`w-5 h-5 ${isFav ? 'fill-rose-500 text-rose-500' : 'text-slate-400'}`}
@@ -228,6 +319,23 @@ export const RestaurantDetailPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {galleryPhotos.length > 0 && (
+        <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+          {galleryPhotos.slice(0, 6).map((photo, idx) => (
+            <div
+              key={`${idx}-${photo.slice(0, 20)}`}
+              className="aspect-[4/3] rounded-xl overflow-hidden border border-slate-200 bg-white"
+            >
+              <SafeFoodImage
+                src={photo}
+                alt={`${restaurant.name} gallery ${idx + 1}`}
+                className="w-full h-full object-cover"
+              />
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Menu Filter & List */}
       <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
@@ -391,6 +499,19 @@ export const RestaurantDetailPage: React.FC = () => {
                 <span>₹{subtotalInr}</span>
               </div>
 
+              <div className="text-xs text-slate-600 space-y-1 tabular-nums">
+                <div className="flex justify-between">
+                  <span>0% Commission Fair-Price Savings</span>
+                  <span className="font-semibold text-emerald-700">~₹{Math.round(subtotalInr * 0.28)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>TAQVION Coins Reward ({cashbackPercent}%)</span>
+                  <span className="font-semibold text-[#071B3A]">
+                    +{Math.max(1, Math.round((subtotalInr * cashbackPercent) / 100))} Coins
+                  </span>
+                </div>
+              </div>
+
               {cartRestId === restaurant.id && subtotalInr < restaurant.minOrderAmount && (
                 <p className="text-xs text-amber-700">
                   Add ₹{restaurant.minOrderAmount - subtotalInr} more to reach minimum order.
@@ -404,6 +525,26 @@ export const RestaurantDetailPage: React.FC = () => {
               >
                 Proceed to Checkout
               </button>
+
+              {cartRestId === restaurant.id && (
+                <button
+                  type="button"
+                  onClick={handleShareCart}
+                  className="w-full py-2.5 rounded-lg border border-slate-200 text-xs font-semibold text-[#071B3A] hover:bg-[#F5F7FA] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {shareCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-700" />
+                      Group Cart Link Copied
+                    </>
+                  ) : (
+                    <>
+                      <Share2 className="w-3.5 h-3.5" />
+                      Share Group Cart Link
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           )}
         </aside>

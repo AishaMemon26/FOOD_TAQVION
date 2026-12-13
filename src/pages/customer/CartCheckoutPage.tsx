@@ -1,6 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { CheckCircle2, LocateFixed, Minus, Plus, ShieldCheck, Trash2 } from 'lucide-react';
+import QRCode from 'qrcode';
+import {
+  CheckCircle2,
+  Clock,
+  Coins,
+  Copy,
+  LocateFixed,
+  Minus,
+  Plus,
+  QrCode,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { useCart } from '../../context/CartContext.tsx';
 import { authFetch } from '../../lib/firebase.ts';
@@ -14,14 +28,23 @@ declare global {
 
 export const CartCheckoutPage: React.FC = () => {
   const navigate = useNavigate();
-  const { dbUser, addresses, loginWithGoogle, refreshUser } = useAuth();
+  const { dbUser, addresses, openAuthModal, refreshUser } = useAuth();
   const { items, restaurantId, restaurantName, subtotalInr, updateQuantity, removeItem, clearCart } =
     useCart();
 
   const [restaurantMeta, setRestaurantMeta] = useState<Restaurant | null>(null);
+  const [platformSettings, setPlatformSettings] = useState<Record<string, string>>({
+    gst_percent: '5',
+    merchant_upi_id: 'taqvionfood@okaxis',
+    cashback_percent: '5',
+    max_coin_redeem_percent: '20',
+  });
   const [couponCode, setCouponCode] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discountInr: number; title: string } | null>(null);
   const [couponError, setCouponError] = useState('');
+
+  const [redeemCoins, setRedeemCoins] = useState(false);
+  const [scheduledFor, setScheduledFor] = useState('ASAP');
 
   const [selectedAddressId, setSelectedAddressId] = useState<number | 'new'>('new');
   const [addressLine, setAddressLine] = useState('');
@@ -31,24 +54,33 @@ export const CartCheckoutPage: React.FC = () => {
   const [lng, setLng] = useState(72.963);
   const [contactPhone, setContactPhone] = useState('');
   const [instructions, setInstructions] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<'cod' | 'upi' | 'card' | 'netbanking'>('cod');
+  const [paymentMethod, setPaymentMethod] = useState<'cod' | 'upi' | 'card' | 'netbanking'>('upi');
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-  const [testPayDialog, setTestPayDialog] = useState<{
+  const [instantPayDialog, setInstantPayDialog] = useState<{
     orderId: number;
     orderNumber: string;
     razorpayOrderId: string;
     amountInr: number;
+    instantPayToken: string;
+    merchantUpiId: string;
+    upiUri: string;
+    qrDataUrl: string;
   } | null>(null);
+  const [utrNumber, setUtrNumber] = useState('');
+  const [upiCopied, setUpiCopied] = useState(false);
 
   useEffect(() => {
     fetch('/api/catalog')
       .then((r) => r.json())
-      .then((data: { restaurants: Restaurant[] }) => {
+      .then((data: { restaurants: Restaurant[]; settings?: Record<string, string> }) => {
         if (restaurantId) {
           const found = data.restaurants.find((r) => r.id === restaurantId) ?? null;
           setRestaurantMeta(found);
+        }
+        if (data.settings) {
+          setPlatformSettings((prev) => ({ ...prev, ...data.settings }));
         }
       })
       .catch(() => undefined);
@@ -66,8 +98,28 @@ export const CartCheckoutPage: React.FC = () => {
 
   const deliveryFeeInr = restaurantMeta?.deliveryFee ?? 25;
   const discountInr = appliedCoupon?.discountInr ?? 0;
-  const taxInr = Math.round(Math.max(0, subtotalInr - discountInr) * 0.05);
-  const grandTotalInr = Math.max(1, subtotalInr - discountInr + deliveryFeeInr + taxInr);
+  const netAfterCoupon = Math.max(0, subtotalInr - discountInr);
+  const maxCoinPct = Math.min(50, Math.max(5, Number(platformSettings.max_coin_redeem_percent || 20)));
+  const maxRedeemByRule = Math.floor((netAfterCoupon * maxCoinPct) / 100);
+  const userCoinsBalance = dbUser?.loyaltyCoins ?? 0;
+  const maxRedeemableCoins = Math.min(userCoinsBalance, maxRedeemByRule);
+  const coinsRedeemedInr = redeemCoins && dbUser ? maxRedeemableCoins : 0;
+
+  const taxableInr = Math.max(0, netAfterCoupon - coinsRedeemedInr);
+  const gstPct = Number(platformSettings.gst_percent || 5);
+  const taxInr = Math.round((taxableInr * gstPct) / 100);
+  const grandTotalInr = Math.max(1, taxableInr + deliveryFeeInr + taxInr);
+
+  const cashbackPct = Math.min(20, Math.max(0, Number(platformSettings.cashback_percent || 5)));
+  const estimatedCoinsEarned = Math.max(2, Math.round((taxableInr * cashbackPct) / 100));
+  const aggregatorSavingsInr = Math.max(15, Math.round(subtotalInr * 0.28));
+
+  const deliverySlots = [
+    { id: 'ASAP', label: `ASAP (~${(restaurantMeta?.avgPrepMinutes ?? 20) + 15} mins)` },
+    { id: 'Lunch · 1:00 PM - 2:00 PM', label: 'Lunch · 1:00 – 2:00 PM' },
+    { id: 'Evening · 5:30 PM - 6:30 PM', label: 'Evening · 5:30 – 6:30 PM' },
+    { id: 'Dinner · 8:00 PM - 9:00 PM', label: 'Dinner · 8:00 – 9:00 PM' },
+  ];
 
   const handleApplyCoupon = async () => {
     setCouponError('');
@@ -118,10 +170,19 @@ export const CartCheckoutPage: React.FC = () => {
     );
   };
 
+  const kitchenUnavailable = Boolean(
+    restaurantMeta &&
+      (!restaurantMeta.isOpen || restaurantMeta.subscriptionStatus === 'expired'),
+  );
+
   const handlePlaceOrder = async () => {
     setError('');
     if (!dbUser) {
-      await loginWithGoogle();
+      openAuthModal();
+      return;
+    }
+    if (kitchenUnavailable) {
+      setError('This restaurant is currently closed or paused. Please choose another kitchen.');
       return;
     }
     if (!restaurantId || items.length === 0) return;
@@ -148,7 +209,6 @@ export const CartCheckoutPage: React.FC = () => {
 
     setSubmitting(true);
     try {
-      // Save new address cleanly if entered
       if (selectedAddressId === 'new' && addressLine.trim()) {
         await authFetch('/api/addresses', {
           method: 'POST',
@@ -179,6 +239,8 @@ export const CartCheckoutPage: React.FC = () => {
           })),
           paymentMethod,
           couponCode: appliedCoupon?.code ?? '',
+          redeemCoins: redeemCoins && maxRedeemableCoins > 0,
+          scheduledFor,
           deliveryAddressText: finalAddressText,
           deliveryLat: finalLat,
           deliveryLng: finalLng,
@@ -195,6 +257,10 @@ export const CartCheckoutPage: React.FC = () => {
           razorpayOrderId: string;
           amountPaise: number;
           testMode: boolean;
+          instantPayMode?: boolean;
+          instantPayToken?: string;
+          merchantUpiId?: string;
+          upiUri?: string;
         };
         error?: string;
       };
@@ -206,13 +272,20 @@ export const CartCheckoutPage: React.FC = () => {
       }
 
       if (paymentMethod === 'cod') {
+        await refreshUser();
         clearCart();
         navigate(`/orders/${data.order.id}`);
         return;
       }
 
       const rzpPublicKey = import.meta.env.VITE_RAZORPAY_KEY_ID as string | undefined;
-      if (rzpPublicKey && window.Razorpay && data.payment && !data.payment.testMode) {
+      if (
+        rzpPublicKey &&
+        window.Razorpay &&
+        data.payment &&
+        data.payment.gateway === 'razorpay' &&
+        !data.payment.testMode
+      ) {
         const rzp = new window.Razorpay({
           key: rzpPublicKey,
           amount: data.payment.amountPaise,
@@ -234,6 +307,7 @@ export const CartCheckoutPage: React.FC = () => {
                 razorpaySignature: resp.razorpay_signature,
               }),
             });
+            await refreshUser();
             clearCart();
             navigate(`/orders/${data.order!.id}`);
           },
@@ -243,12 +317,29 @@ export const CartCheckoutPage: React.FC = () => {
         return;
       }
 
-      // Razorpay Test Mode Checkout Confirmation (verified server-side)
-      setTestPayDialog({
+      // Zero-Key Instant Scannable UPI QR & Server-Signed Checkout Verification
+      const merchantUpiId = data.payment?.merchantUpiId || platformSettings.merchant_upi_id || 'taqvionfood@okaxis';
+      const upiUri =
+        data.payment?.upiUri ||
+        `upi://pay?pa=${encodeURIComponent(merchantUpiId)}&pn=${encodeURIComponent('TAQVION FOOD')}&am=${data.order.grandTotalInr.toFixed(2)}&cu=INR&tn=${encodeURIComponent(`Order ${data.order.orderNumber}`)}`;
+
+      const qrDataUrl = await QRCode.toDataURL(upiUri, {
+        width: 220,
+        margin: 1,
+        color: { dark: '#071B3A', light: '#FFFFFF' },
+      });
+
+      setUtrNumber('');
+      setUpiCopied(false);
+      setInstantPayDialog({
         orderId: data.order.id,
         orderNumber: data.order.orderNumber,
         razorpayOrderId: data.payment?.razorpayOrderId ?? '',
         amountInr: data.order.grandTotalInr,
+        instantPayToken: data.payment?.instantPayToken ?? '',
+        merchantUpiId,
+        upiUri,
+        qrDataUrl,
       });
       setSubmitting(false);
     } catch {
@@ -257,24 +348,30 @@ export const CartCheckoutPage: React.FC = () => {
     }
   };
 
-  const confirmTestRazorpayPayment = async () => {
-    if (!testPayDialog) return;
+  const confirmInstantUpiPayment = async () => {
+    if (!instantPayDialog) return;
     setSubmitting(true);
+    setError('');
     try {
+      const cleanUtr = utrNumber.trim();
+      const paymentRef = cleanUtr ? `upi_utr_${cleanUtr}` : `upi_instant_${Date.now()}`;
       const res = await authFetch('/api/payments/razorpay/verify', {
         method: 'POST',
         body: JSON.stringify({
-          orderId: testPayDialog.orderId,
-          razorpayOrderId: testPayDialog.razorpayOrderId,
-          razorpayPaymentId: `pay_test_${Date.now()}`,
-          razorpaySignature: 'test_verified_signature',
+          orderId: instantPayDialog.orderId,
+          razorpayOrderId: instantPayDialog.razorpayOrderId,
+          razorpayPaymentId: paymentRef,
+          instantPayToken: instantPayDialog.instantPayToken,
+          utrNumber: cleanUtr || undefined,
         }),
       });
       if (res.ok) {
+        await refreshUser();
         clearCart();
-        navigate(`/orders/${testPayDialog.orderId}`);
+        navigate(`/orders/${instantPayDialog.orderId}`);
       } else {
-        setError('Server payment verification rejected the transaction.');
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setError(body.error || 'Server payment verification rejected the transaction.');
       }
     } finally {
       setSubmitting(false);
@@ -286,7 +383,7 @@ export const CartCheckoutPage: React.FC = () => {
       <div className="max-w-3xl mx-auto px-4 py-16 text-center">
         <h1 className="font-display text-2xl font-bold text-[#071B3A]">Your cart is empty</h1>
         <p className="mt-2 text-sm text-slate-600">
-          Explore restaurants in Himatnagar &amp; Sabarkantha to add dishes to your order.
+          Explore 0%-commission restaurants in Himatnagar &amp; Sabarkantha to add dishes to your order.
         </p>
         <Link
           to="/restaurants"
@@ -300,12 +397,18 @@ export const CartCheckoutPage: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8">
-      <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#071B3A]">
-        Checkout — {restaurantName}
-      </h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#071B3A]">
+          Checkout — {restaurantName}
+        </h1>
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-lg tabular-nums">
+          <Sparkles className="w-3.5 h-3.5" />
+          0% Commission · Saving ~₹{aggregatorSavingsInr} vs. aggregator markups
+        </span>
+      </div>
 
       <div className="mt-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-        {/* Left: Delivery Address, Instructions, Payment */}
+        {/* Left: Delivery Address, Slot Scheduling, Payment */}
         <div className="lg:col-span-7 space-y-6">
           <div className="bg-white rounded-xl border border-slate-200 p-6">
             <div className="flex items-center justify-between gap-4">
@@ -429,16 +532,47 @@ export const CartCheckoutPage: React.FC = () => {
             </div>
           </div>
 
+          {/* 2. Scheduled Delivery Time Slot */}
           <div className="bg-white rounded-xl border border-slate-200 p-6">
-            <h2 className="font-display text-lg font-bold text-[#071B3A]">2. Payment Method</h2>
+            <h2 className="font-display text-lg font-bold text-[#071B3A] flex items-center gap-2">
+              <Clock className="w-4 h-4 text-[#071B3A]" />
+              2. Delivery Time Slot
+            </h2>
             <p className="mt-1 text-xs text-slate-500">
-              Online payments are verified strictly on the server via Razorpay signatures.
+              Order right now or pre-schedule fresh preparation for lunch, evening, or family dinner.
+            </p>
+            <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {deliverySlots.map((slot) => (
+                <button
+                  key={slot.id}
+                  type="button"
+                  onClick={() => setScheduledFor(slot.id)}
+                  className={`px-3 py-2.5 rounded-lg border text-xs font-semibold text-left cursor-pointer transition-colors ${
+                    scheduledFor === slot.id
+                      ? 'border-[#071B3A] bg-[#071B3A] text-white'
+                      : 'border-slate-200 text-[#152238] hover:border-slate-300'
+                  }`}
+                >
+                  {slot.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-6">
+            <h2 className="font-display text-lg font-bold text-[#071B3A]">3. Payment Method</h2>
+            <p className="mt-1 text-xs text-slate-500">
+              Zero-fee Instant UPI QR verified by cryptographic order tokens, or Cash on Delivery.
             </p>
 
             <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
               {[
+                {
+                  id: 'upi',
+                  label: 'Instant UPI QR (GPay / PhonePe / Paytm)',
+                  sub: 'Scan QR or launch UPI app directly',
+                },
                 { id: 'cod', label: 'Cash on Delivery (COD)', sub: 'Pay cash or UPI on doorstep' },
-                { id: 'upi', label: 'UPI (GPay / PhonePe / Paytm)', sub: 'Instant Razorpay UPI checkout' },
                 { id: 'card', label: 'Debit / Credit Card', sub: 'Visa, Mastercard, RuPay' },
                 { id: 'netbanking', label: 'Net Banking', sub: 'All major Indian banks' },
               ].map((m) => (
@@ -467,7 +601,7 @@ export const CartCheckoutPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Right: Order Items, Coupon & Totals */}
+        {/* Right: Order Items, Coins Wallet, Coupon & Totals */}
         <div className="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-6 space-y-5">
           <h2 className="font-display text-lg font-bold text-[#071B3A]">Order Summary</h2>
 
@@ -524,6 +658,34 @@ export const CartCheckoutPage: React.FC = () => {
             })}
           </div>
 
+          {/* TAQVION Coins Wallet Redemption */}
+          <div className="rounded-xl border border-slate-200 bg-[#F5F7FA] p-3.5">
+            <label className="flex items-start justify-between gap-3 cursor-pointer">
+              <div className="flex items-start gap-2.5">
+                <Coins className="w-4 h-4 text-[#071B3A] mt-0.5 shrink-0" />
+                <div className="text-xs">
+                  <p className="font-bold text-[#071B3A]">
+                    Redeem TAQVION Coins ({dbUser ? userCoinsBalance : 100} available)
+                  </p>
+                  <p className="text-slate-600 mt-0.5 tabular-nums">
+                    {dbUser
+                      ? maxRedeemableCoins > 0
+                        ? `Apply up to ₹${maxRedeemableCoins} (${maxCoinPct}% max per order)`
+                        : 'Minimum subtotal required to redeem coins'
+                      : 'Sign in to redeem your 100 welcome coins (1 Coin = ₹1)'}
+                  </p>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                disabled={!dbUser || maxRedeemableCoins <= 0}
+                checked={redeemCoins && maxRedeemableCoins > 0}
+                onChange={(e) => setRedeemCoins(e.target.checked)}
+                className="mt-1 h-4 w-4 accent-[#071B3A]"
+              />
+            </label>
+          </div>
+
           {/* Coupon Input */}
           <div className="pt-3 border-t border-slate-100">
             <div className="flex gap-2">
@@ -557,81 +719,158 @@ export const CartCheckoutPage: React.FC = () => {
               <span>Item Subtotal</span>
               <span>₹{subtotalInr}</span>
             </div>
-            <div className="flex justify-between text-slate-600">
-              <span>Delivery Fee</span>
-              <span>₹{deliveryFeeInr}</span>
-            </div>
-            <div className="flex justify-between text-slate-600">
-              <span>GST &amp; Taxes (5%)</span>
-              <span>₹{taxInr}</span>
-            </div>
             {discountInr > 0 && (
               <div className="flex justify-between text-emerald-700 font-medium">
                 <span>Coupon Discount</span>
                 <span>–₹{discountInr}</span>
               </div>
             )}
+            {coinsRedeemedInr > 0 && (
+              <div className="flex justify-between text-emerald-700 font-medium">
+                <span>TAQVION Coins Redeemed</span>
+                <span>–₹{coinsRedeemedInr}</span>
+              </div>
+            )}
+            <div className="flex justify-between text-slate-600">
+              <span>Delivery Fee</span>
+              <span>₹{deliveryFeeInr}</span>
+            </div>
+            <div className="flex justify-between text-slate-600">
+              <span>GST &amp; Taxes ({gstPct}%)</span>
+              <span>₹{taxInr}</span>
+            </div>
             <div className="pt-2 border-t border-slate-200 flex justify-between text-base font-bold text-[#071B3A]">
               <span>Grand Total</span>
               <span>₹{grandTotalInr}</span>
             </div>
           </div>
 
+          <div className="rounded-lg border border-slate-200 px-3 py-2.5 text-xs text-[#071B3A] flex items-center justify-between tabular-nums">
+            <span>Reward on delivery ({cashbackPct}% back)</span>
+            <strong className="text-emerald-700">+{estimatedCoinsEarned} TAQVION Coins</strong>
+          </div>
+
+          {kitchenUnavailable && (
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 font-medium">
+              {restaurantMeta?.subscriptionStatus === 'expired'
+                ? 'Orders for this restaurant are temporarily paused pending subscription renewal.'
+                : 'This kitchen is currently closed for orders.'}
+            </p>
+          )}
+
           {error && <p className="text-xs text-rose-600 font-medium">{error}</p>}
 
           <button
             type="button"
-            disabled={submitting}
+            disabled={submitting || (Boolean(dbUser) && kitchenUnavailable)}
             onClick={handlePlaceOrder}
             className="w-full py-3.5 rounded-xl bg-[#12D9FF] text-[#071B3A] text-sm font-extrabold hover:bg-[#12D9FF]/90 transition-colors cursor-pointer disabled:opacity-60"
           >
             {!dbUser
-              ? 'Sign In with Google to Place Order'
+              ? 'Sign In to Place Order'
               : submitting
                 ? 'Processing Order...'
                 : paymentMethod === 'cod'
                   ? `Place COD Order · ₹${grandTotalInr}`
-                  : `Pay ₹${grandTotalInr} via Razorpay`}
+                  : `Pay ₹${grandTotalInr} via Instant UPI`}
           </button>
 
           <p className="text-xs text-slate-500 flex items-center justify-center gap-1.5">
             <ShieldCheck className="w-4 h-4 text-[#071B3A]" />
-            Protected by server-side totals &amp; OTP delivery confirmation
+            Protected by server-side totals, OTP handover &amp; signed UPI tokens
           </p>
         </div>
       </div>
 
-      {/* Test Mode Razorpay Gateway Dialog */}
-      {testPayDialog && (
+      {/* Zero-Key Instant Scannable UPI QR Payment Modal */}
+      {instantPayDialog && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl">
-            <p className="text-xs font-mono text-slate-500">Razorpay Test Mode Gateway</p>
-            <h3 className="mt-1 font-display text-xl font-bold text-[#071B3A]">
-              Authorize Payment · ₹{testPayDialog.amountInr}
-            </h3>
-            <p className="mt-2 text-sm text-slate-600">
-              Order <strong>{testPayDialog.orderNumber}</strong> is created in pending status.
-              Confirming below verifies the test transaction on the backend before marking it paid.
-            </p>
-            <div className="mt-5 flex gap-3">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-xs font-mono text-slate-500">
+                <QrCode className="w-4 h-4 text-[#071B3A]" />
+                TAQVION Instant UPI Gateway
+              </span>
+              <span className="text-xs font-bold text-[#071B3A] tabular-nums">
+                {instantPayDialog.orderNumber}
+              </span>
+            </div>
+
+            <div>
+              <h3 className="font-display text-xl font-bold text-[#071B3A] tabular-nums">
+                Scan &amp; Pay · ₹{instantPayDialog.amountInr}
+              </h3>
+              <p className="mt-1 text-xs text-slate-600">
+                Scan this UPI QR with GPay, PhonePe, Paytm, or BHIM, or tap below to launch your
+                UPI app directly.
+              </p>
+            </div>
+
+            <div className="flex flex-col items-center justify-center p-4 rounded-xl border border-slate-200 bg-[#F5F7FA]">
+              <img
+                src={instantPayDialog.qrDataUrl}
+                alt={`UPI QR code for ${instantPayDialog.orderNumber}`}
+                className="w-48 h-48 rounded-lg bg-white p-2 border border-slate-200"
+              />
+              <div className="mt-3 flex items-center gap-2 text-xs">
+                <span className="font-mono font-semibold text-[#071B3A]">
+                  {instantPayDialog.merchantUpiId}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(instantPayDialog.merchantUpiId);
+                    setUpiCopied(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white text-[11px] font-semibold text-[#071B3A] cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" />
+                  {upiCopied ? 'Copied' : 'Copy UPI'}
+                </button>
+              </div>
+              <a
+                href={instantPayDialog.upiUri}
+                className="mt-2.5 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#071B3A] text-white text-xs font-bold"
+              >
+                <Smartphone className="w-3.5 h-3.5 text-[#12D9FF]" />
+                Open UPI App (GPay / PhonePe / Paytm)
+              </a>
+            </div>
+
+            <div>
+              <label className="text-xs font-semibold text-slate-600 block mb-1">
+                12-digit UPI UTR / Reference (optional)
+              </label>
+              <input
+                type="text"
+                value={utrNumber}
+                onChange={(e) => setUtrNumber(e.target.value)}
+                placeholder="e.g. 432891045210"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs font-mono"
+              />
+            </div>
+
+            {error && <p className="text-xs text-rose-600 font-medium">{error}</p>}
+
+            <div className="flex gap-3 pt-1">
               <button
                 type="button"
                 onClick={() => {
-                  setTestPayDialog(null);
+                  setInstantPayDialog(null);
                   clearCart();
-                  navigate(`/orders/${testPayDialog.orderId}`);
+                  navigate(`/orders/${instantPayDialog.orderId}`);
                 }}
-                className="flex-1 py-2.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
+                className="px-4 py-2.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
               >
-                Leave Pending / Fail
+                Pay Later / Track
               </button>
               <button
                 type="button"
                 disabled={submitting}
-                onClick={confirmTestRazorpayPayment}
-                className="flex-1 py-2.5 rounded-lg bg-[#071B3A] text-white text-xs font-bold cursor-pointer"
+                onClick={confirmInstantUpiPayment}
+                className="flex-1 py-2.5 rounded-lg bg-[#12D9FF] text-[#071B3A] text-xs font-extrabold cursor-pointer"
               >
-                {submitting ? 'Verifying...' : 'Verify & Complete Payment'}
+                {submitting ? 'Verifying...' : "I've Paid · Verify & Confirm Order"}
               </button>
             </div>
           </div>
@@ -640,3 +879,4 @@ export const CartCheckoutPage: React.FC = () => {
     </div>
   );
 };
+

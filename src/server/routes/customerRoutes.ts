@@ -1,8 +1,9 @@
 import crypto from 'crypto';
 import { Router } from 'express';
-import { and, desc, eq, inArray, or } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import {
+  appSettings,
   coupons,
   customerAddresses,
   deliveryLocations,
@@ -16,17 +17,26 @@ import {
   payments,
   paymentWebhookEvents,
   refunds,
+  restaurantSubscriptions,
   restaurants,
   reviews,
   supportTickets,
   users,
 } from '../../db/schema.ts';
-import { requireAuth, type AuthRequest } from '../../middleware/auth.ts';
+import { isAdminPrivileged, requireAuth, type AuthRequest } from '../../middleware/auth.ts';
 import {
   canTransitionOrder,
   generateDeliveryOtp,
   generateOrderNumber,
 } from '../orderStateMachine.ts';
+import {
+  buildUpiPaymentUri,
+  calculateCoinsEarned,
+  calculateLoyaltyRedemption,
+  safeTimingEqualHex,
+  signInstantPayToken,
+  verifyInstantPayToken,
+} from '../instantPay.ts';
 import { broadcastEvent } from '../realtime.ts';
 
 export const customerRoutes = Router();
@@ -36,6 +46,11 @@ customerRoutes.use(requireAuth);
 customerRoutes.get('/auth/me', async (req: AuthRequest, res) => {
   try {
     const user = req.dbUser!;
+    const roleTargets =
+      user.role === 'founder'
+        ? ['founder', 'super_admin']
+        : [user.role];
+
     const [addresses, favs, unreadNotifications] = await Promise.all([
       db.select().from(customerAddresses).where(eq(customerAddresses.userId, user.id)),
       db.select().from(favorites).where(eq(favorites.userId, user.id)),
@@ -45,7 +60,7 @@ customerRoutes.get('/auth/me', async (req: AuthRequest, res) => {
         .where(
           or(
             eq(notifications.userId, user.id),
-            eq(notifications.targetRole, user.role),
+            and(isNull(notifications.userId), inArray(notifications.targetRole, roleTargets)),
           ),
         )
         .orderBy(desc(notifications.createdAt))
@@ -171,7 +186,84 @@ customerRoutes.post('/favorites/toggle', async (req: AuthRequest, res) => {
   }
 });
 
-// Create Order (Idempotent, server-side price & tax computation, Razorpay or COD)
+// Recently ordered dishes for Customer Homepage
+customerRoutes.get('/orders/recent-items', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.dbUser!.id;
+    const recentOrders = await db
+      .select({
+        orderId: orders.id,
+        restaurantId: orders.restaurantId,
+        restaurantName: restaurants.name,
+        restaurantSlug: restaurants.slug,
+      })
+      .from(orders)
+      .innerJoin(restaurants, eq(orders.restaurantId, restaurants.id))
+      .where(eq(orders.customerUserId, userId))
+      .orderBy(desc(orders.createdAt))
+      .limit(8);
+
+    if (recentOrders.length === 0) {
+      res.json({ recentItems: [] });
+      return;
+    }
+
+    const orderIds = recentOrders.map((o) => o.orderId);
+    const items = await db
+      .select()
+      .from(orderItems)
+      .where(inArray(orderItems.orderId, orderIds));
+
+    const menuIds = Array.from(
+      new Set(items.map((i) => i.menuItemId).filter((id): id is number => Boolean(id))),
+    );
+    const menuRows =
+      menuIds.length > 0
+        ? await db.select().from(menuItems).where(inArray(menuItems.id, menuIds))
+        : [];
+    const menuMap = new Map(menuRows.map((m) => [m.id, m]));
+    const orderRestMap = new Map(recentOrders.map((o) => [o.orderId, o]));
+
+    const seenKeys = new Set<string>();
+    const recentItems: Array<{
+      menuItemId: number | null;
+      itemName: string;
+      unitPriceInr: number;
+      restaurantId: number;
+      restaurantName: string;
+      restaurantSlug: string;
+      imageUrl: string;
+      isVeg: boolean;
+    }> = [];
+
+    for (const item of items) {
+      const rest = orderRestMap.get(item.orderId);
+      if (!rest) continue;
+      const key = `${rest.restaurantId}:${item.itemName}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const m = item.menuItemId ? menuMap.get(item.menuItemId) : undefined;
+      recentItems.push({
+        menuItemId: item.menuItemId,
+        itemName: item.itemName,
+        unitPriceInr: item.unitPriceInr,
+        restaurantId: rest.restaurantId,
+        restaurantName: rest.restaurantName,
+        restaurantSlug: rest.restaurantSlug,
+        imageUrl: m?.imageUrl || '',
+        isVeg: m?.isVeg ?? true,
+      });
+      if (recentItems.length >= 6) break;
+    }
+
+    res.json({ recentItems });
+  } catch (error) {
+    console.error('Recent items fetch failed:', error);
+    res.status(500).json({ error: 'Unable to fetch recently ordered items.' });
+  }
+});
+
+// Create Order (Idempotent per customer, server-side price & tax computation, active subscription check)
 customerRoutes.post('/orders', async (req: AuthRequest, res) => {
   try {
     const user = req.dbUser!;
@@ -186,6 +278,8 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
       }>;
       paymentMethod?: string;
       couponCode?: string;
+      redeemCoins?: boolean;
+      scheduledFor?: string;
       deliveryAddressText?: string;
       deliveryLat?: number;
       deliveryLng?: number;
@@ -197,6 +291,8 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
     const restaurantId = Number(body.restaurantId);
     const itemsInput = Array.isArray(body.items) ? body.items : [];
     const paymentMethod = String(body.paymentMethod ?? 'cod').toLowerCase();
+    const scheduledFor = String(body.scheduledFor ?? 'ASAP').trim().slice(0, 64) || 'ASAP';
+    const wantsRedeemCoins = Boolean(body.redeemCoins);
     const deliveryAddressText = String(body.deliveryAddressText ?? '').trim();
     const contactPhone = String(body.contactPhone ?? user.phone ?? '').trim();
     const idempotencyKey =
@@ -215,11 +311,11 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
       return;
     }
 
-    // Duplicate order idempotency check
+    // Customer-scoped duplicate order idempotency check
     const dupOrder = await db
       .select()
       .from(orders)
-      .where(eq(orders.idempotencyKey, idempotencyKey))
+      .where(and(eq(orders.idempotencyKey, idempotencyKey), eq(orders.customerUserId, user.id)))
       .limit(1);
     if (dupOrder.length > 0) {
       res.status(200).json({ order: dupOrder[0], deduplicated: true });
@@ -231,11 +327,32 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
       .from(restaurants)
       .where(eq(restaurants.id, restaurantId))
       .limit(1);
-    if (restRows.length === 0 || !restRows[0].isApproved || !restRows[0].isOpen) {
+    if (restRows.length === 0 || !restRows[0].isApproved || !restRows[0].isOpen || restRows[0].status !== 'approved') {
       res.status(400).json({ error: 'Restaurant is currently unavailable for ordering.' });
       return;
     }
     const restaurant = restRows[0];
+
+    // Verify subscription is not expired (grace period permits ordering, expired blocks new orders while keeping history)
+    const subRows = await db
+      .select()
+      .from(restaurantSubscriptions)
+      .where(eq(restaurantSubscriptions.restaurantId, restaurant.id))
+      .orderBy(desc(restaurantSubscriptions.createdAt))
+      .limit(1);
+    if (subRows.length > 0) {
+      const sub = subRows[0];
+      if (
+        sub.status === 'expired' ||
+        sub.status === 'cancelled' ||
+        new Date() > new Date(sub.graceEndDate)
+      ) {
+        res.status(400).json({
+          error: `${restaurant.name}'s platform subscription has expired and new orders are temporarily paused.`,
+        });
+        return;
+      }
+    }
 
     const menuIds = itemsInput.map((i) => Number(i.menuItemId));
     const dbMenuItems = await db
@@ -329,7 +446,8 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
         .limit(1);
       if (couponRows.length > 0) {
         const c = couponRows[0];
-        if (subtotalInr >= c.minOrderInr) {
+        const notExpired = !c.validUntil || new Date(c.validUntil) >= new Date();
+        if (notExpired && subtotalInr >= c.minOrderInr) {
           const raw =
             c.discountType === 'percent'
               ? Math.round((subtotalInr * c.discountValue) / 100)
@@ -339,40 +457,82 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
       }
     }
 
+    const allSettingsRows = await db.select().from(appSettings);
+    const settingsMap = Object.fromEntries(allSettingsRows.map((s) => [s.key, s.value]));
+    const gstPercent = Number(settingsMap['gst_percent'] ?? 5);
+    const cashbackPercent = Number(settingsMap['cashback_percent'] ?? 5);
+    const maxCoinRedeemPercent = Number(settingsMap['max_coin_redeem_percent'] ?? 20);
+    const merchantUpiId = settingsMap['merchant_upi_id'] || 'taqvionfood@upi';
+
     const deliveryFeeInr = restaurant.deliveryFee;
-    const taxInr = Math.round((subtotalInr - discountInr) * 0.05);
-    const grandTotalInr = Math.max(1, subtotalInr - discountInr + deliveryFeeInr + taxInr);
     const isCod = paymentMethod === 'cod';
     const otp = generateDeliveryOtp();
     const orderNumber = generateOrderNumber();
 
-    // Optional Razorpay server order creation when keys are configured
-    let razorpayOrderId = '';
     const rzpKeyId = process.env['RAZORPAY_KEY_ID'];
     const rzpSecret = process.env['RAZORPAY_KEY_SECRET'];
-    if (!isCod && rzpKeyId && rzpSecret) {
-      const authToken = Buffer.from(`${rzpKeyId}:${rzpSecret}`).toString('base64');
-      const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${authToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          amount: grandTotalInr * 100,
-          currency: 'INR',
-          receipt: orderNumber,
-        }),
-      });
-      if (rzpRes.ok) {
-        const rzpData = (await rzpRes.json()) as { id?: string };
-        razorpayOrderId = rzpData.id ?? '';
-      }
-    } else if (!isCod) {
-      razorpayOrderId = `order_test_${crypto.randomBytes(6).toString('hex')}`;
-    }
+    const isLiveRazorpay = Boolean(!isCod && rzpKeyId && rzpSecret);
 
     const createdResult = await db.transaction(async (tx) => {
+      const freshUsers = await tx
+        .select({ loyaltyCoins: users.loyaltyCoins })
+        .from(users)
+        .where(eq(users.id, user.id))
+        .limit(1);
+      const availableCoins = freshUsers[0]?.loyaltyCoins ?? 0;
+
+      const subtotalAfterCoupon = Math.max(0, subtotalInr - discountInr);
+      const { coinsRedeemedInr } = calculateLoyaltyRedemption(
+        subtotalAfterCoupon,
+        availableCoins,
+        maxCoinRedeemPercent,
+        wantsRedeemCoins,
+      );
+
+      if (coinsRedeemedInr > 0) {
+        const deducted = await tx
+          .update(users)
+          .set({
+            loyaltyCoins: sql`${users.loyaltyCoins} - ${coinsRedeemedInr}`,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(users.id, user.id), gte(users.loyaltyCoins, coinsRedeemedInr)))
+          .returning({ id: users.id });
+        if (deducted.length === 0) {
+          throw new Error('INSUFFICIENT_COINS');
+        }
+      }
+
+      const netFoodSubtotal = Math.max(0, subtotalAfterCoupon - coinsRedeemedInr);
+      const taxInr = Math.round((netFoodSubtotal * gstPercent) / 100);
+      const grandTotalInr = Math.max(1, netFoodSubtotal + deliveryFeeInr + taxInr);
+      const coinsEarned = calculateCoinsEarned(netFoodSubtotal, cashbackPercent);
+
+      let razorpayOrderId = '';
+      if (isLiveRazorpay) {
+        const authToken = Buffer.from(`${rzpKeyId}:${rzpSecret}`).toString('base64');
+        const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${authToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            amount: grandTotalInr * 100,
+            currency: 'INR',
+            receipt: orderNumber,
+          }),
+        });
+        if (rzpRes.ok) {
+          const rzpData = (await rzpRes.json()) as { id?: string };
+          razorpayOrderId = rzpData.id ?? '';
+        } else {
+          throw new Error('RAZORPAY_ORDER_FAILED');
+        }
+      } else if (!isCod) {
+        razorpayOrderId = `taq_upi_${crypto.randomBytes(6).toString('hex')}`;
+      }
+
       const [newOrder] = await tx
         .insert(orders)
         .values({
@@ -387,8 +547,11 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
           deliveryFeeInr,
           taxInr,
           discountInr,
+          coinsRedeemedInr,
+          coinsEarned,
           grandTotalInr,
           couponCode: cleanCoupon,
+          scheduledFor,
           deliveryAddressText,
           deliveryLat: Number(body.deliveryLat ?? 23.5969),
           deliveryLng: Number(body.deliveryLng ?? 72.963),
@@ -414,8 +577,8 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
         changedByUserId: user.id,
         actorRole: user.role,
         note: isCod
-          ? `Order placed with Cash on Delivery (₹${grandTotalInr} due)`
-          : `Order placed; awaiting server payment verification (${paymentMethod.toUpperCase()})`,
+          ? `Order placed with Cash on Delivery (₹${grandTotalInr} due · ${scheduledFor})`
+          : `Order placed; awaiting server payment verification (${paymentMethod.toUpperCase()} · ${scheduledFor})`,
       });
 
       const [paymentRow] = await tx
@@ -425,7 +588,7 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
           userId: user.id,
           amountInr: grandTotalInr,
           currency: 'INR',
-          gateway: isCod ? 'cod' : 'razorpay',
+          gateway: isCod ? 'cod' : isLiveRazorpay ? 'razorpay' : 'instant_upi',
           method: paymentMethod,
           status: isCod ? 'cod_due' : 'created',
           razorpayOrderId,
@@ -446,32 +609,38 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
         }
       }
 
-      await tx.insert(notifications).values([
+      const notifBatch: Array<typeof notifications.$inferInsert> = [
         {
           userId: user.id,
           targetRole: 'customer',
           title: `Order ${orderNumber} Placed`,
-          body: `Your order from ${restaurant.name} (₹${grandTotalInr}) has been placed.`,
+          body: `Your order from ${restaurant.name} (₹${grandTotalInr}) has been placed.${
+            coinsEarned > 0 ? ` Earn +${coinsEarned} TAQVION Coins on delivery.` : ''
+          }`,
           type: 'order',
           referenceId: String(newOrder.id),
         },
-        {
+      ];
+      if (restaurant.ownerUserId) {
+        notifBatch.push({
           userId: restaurant.ownerUserId,
           targetRole: 'restaurant_owner',
           title: `New Order ${orderNumber}`,
-          body: `Incoming order worth ₹${grandTotalInr} (${paymentMethod.toUpperCase()}).`,
+          body: `Incoming order worth ₹${grandTotalInr} (${paymentMethod.toUpperCase()} · ${scheduledFor}).`,
           type: 'order',
           referenceId: String(newOrder.id),
-        },
-      ]);
+        });
+      }
+      await tx.insert(notifications).values(notifBatch);
 
-      return { newOrder, paymentRow };
+      return { newOrder, paymentRow, grandTotalInr };
     });
 
     broadcastEvent(
       [
         `user:${user.id}`,
         `restaurant:${restaurant.id}`,
+        'role:founder',
         'role:super_admin',
         'role:admin',
       ],
@@ -484,31 +653,68 @@ customerRoutes.post('/orders', async (req: AuthRequest, res) => {
       },
     );
 
+    const instantPayMode = !isCod && !isLiveRazorpay;
+    const instantPayToken = instantPayMode
+      ? signInstantPayToken(
+          createdResult.newOrder.id,
+          createdResult.paymentRow.razorpayOrderId,
+          createdResult.grandTotalInr,
+        )
+      : '';
+    const upiUri = !isCod
+      ? buildUpiPaymentUri({
+          merchantUpiId,
+          amountInr: createdResult.grandTotalInr,
+          orderNumber: createdResult.newOrder.orderNumber,
+        })
+      : '';
+
     res.status(201).json({
       order: createdResult.newOrder,
       payment: {
         id: createdResult.paymentRow.id,
         gateway: createdResult.paymentRow.gateway,
         razorpayOrderId: createdResult.paymentRow.razorpayOrderId,
-        amountPaise: grandTotalInr * 100,
-        testMode: !rzpKeyId || !rzpSecret,
+        amountPaise: createdResult.grandTotalInr * 100,
+        testMode: instantPayMode,
+        instantPayMode,
+        instantPayToken,
+        merchantUpiId,
+        upiUri,
       },
     });
   } catch (error) {
+    if (error instanceof Error && error.message === 'RAZORPAY_ORDER_FAILED') {
+      res.status(502).json({ error: 'Razorpay gateway order creation failed. Please try again or use COD.' });
+      return;
+    }
+    if (error instanceof Error && error.message === 'INSUFFICIENT_COINS') {
+      res.status(409).json({ error: 'Your TAQVION Coins balance changed. Please retry checkout.' });
+      return;
+    }
     console.error('Order creation error:', error);
     res.status(500).json({ error: 'Unable to create order right now.' });
   }
 });
 
-// Server-side Razorpay Payment Verification
+// Server-side Payment Verification (Supports Live Razorpay HMAC AND Zero-Key Server-Signed Instant UPI Pay)
 customerRoutes.post('/payments/razorpay/verify', async (req: AuthRequest, res) => {
   try {
     const user = req.dbUser!;
-    const { orderId, razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body as {
+    const {
+      orderId,
+      razorpayOrderId,
+      razorpayPaymentId,
+      razorpaySignature,
+      instantPayToken,
+      utrNumber,
+    } = req.body as {
       orderId?: number;
       razorpayOrderId?: string;
       razorpayPaymentId?: string;
       razorpaySignature?: string;
+      instantPayToken?: string;
+      utrNumber?: string;
     };
 
     if (!orderId || !razorpayOrderId || !razorpayPaymentId) {
@@ -526,9 +732,33 @@ customerRoutes.post('/payments/razorpay/verify', async (req: AuthRequest, res) =
       res.status(404).json({ error: 'Order not found.' });
       return;
     }
+    const order = orderRows[0];
+
+    const paymentRows = await db
+      .select()
+      .from(payments)
+      .where(eq(payments.orderId, Number(orderId)))
+      .limit(1);
+    if (paymentRows.length === 0) {
+      res.status(404).json({ error: 'Payment record not found.' });
+      return;
+    }
+    const paymentRow = paymentRows[0];
+
+    if (paymentRow.status === 'captured') {
+      res.json({ verified: true, paymentStatus: 'paid', deduplicated: true });
+      return;
+    }
+
+    if (paymentRow.razorpayOrderId && paymentRow.razorpayOrderId !== razorpayOrderId) {
+      res.status(400).json({ error: 'Payment order ID mismatch for this order.' });
+      return;
+    }
 
     const rzpSecret = process.env['RAZORPAY_KEY_SECRET'];
-    if (rzpSecret) {
+    const isLiveGatewayOrder = Boolean(rzpSecret && paymentRow.gateway === 'razorpay');
+
+    if (isLiveGatewayOrder && rzpSecret) {
       if (!razorpaySignature) {
         res.status(400).json({ error: 'Payment signature is required for live verification.' });
         return;
@@ -538,11 +768,11 @@ customerRoutes.post('/payments/razorpay/verify', async (req: AuthRequest, res) =
         .update(`${razorpayOrderId}|${razorpayPaymentId}`)
         .digest('hex');
 
-      if (expectedSig !== razorpaySignature) {
+      if (!safeTimingEqualHex(expectedSig, razorpaySignature)) {
         await db
           .update(payments)
           .set({ status: 'failed', updatedAt: new Date() })
-          .where(eq(payments.orderId, Number(orderId)));
+          .where(eq(payments.id, paymentRow.id));
         await db
           .update(orders)
           .set({ paymentStatus: 'failed', updatedAt: new Date() })
@@ -550,29 +780,43 @@ customerRoutes.post('/payments/razorpay/verify', async (req: AuthRequest, res) =
         res.status(400).json({ error: 'Invalid payment signature. Order not marked paid.' });
         return;
       }
-    } else if (razorpaySignature !== 'test_verified_signature') {
-      res.status(400).json({
-        error:
-          'Razorpay credentials are not configured; only explicit test-mode verification is permitted.',
-      });
-      return;
+    } else {
+      // Zero-Key Instant UPI QR Pay: verify server-issued HMAC token bound to orderId + total
+      const validInstantToken = verifyInstantPayToken(
+        order.id,
+        razorpayOrderId,
+        order.grandTotalInr,
+        String(instantPayToken ?? ''),
+      );
+      if (!validInstantToken) {
+        res.status(400).json({
+          error: 'Invalid or tampered Instant Pay verification token. Order not marked paid.',
+        });
+        return;
+      }
     }
+
+    const cleanUtr = String(utrNumber ?? '')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 40);
+    const finalPaymentRef = cleanUtr || razorpayPaymentId;
 
     await db.transaction(async (tx) => {
       await tx
         .update(payments)
         .set({
           status: 'captured',
-          razorpayPaymentId,
-          razorpaySignature: razorpaySignature ?? '',
+          razorpayPaymentId: finalPaymentRef,
+          razorpaySignature: razorpaySignature ?? instantPayToken ?? '',
           updatedAt: new Date(),
         })
-        .where(eq(payments.orderId, Number(orderId)));
+        .where(eq(payments.id, paymentRow.id));
 
       await tx
         .update(orders)
         .set({
           paymentStatus: 'paid',
+          upiReference: cleanUtr || finalPaymentRef,
           updatedAt: new Date(),
         })
         .where(eq(orders.id, Number(orderId)));
@@ -583,7 +827,7 @@ customerRoutes.post('/payments/razorpay/verify', async (req: AuthRequest, res) =
       paymentStatus: 'paid',
     });
 
-    res.json({ verified: true, paymentStatus: 'paid' });
+    res.json({ verified: true, paymentStatus: 'paid', upiReference: cleanUtr || finalPaymentRef });
   } catch (error) {
     console.error('Payment verification error:', error);
     res.status(500).json({ error: 'Payment verification failed.' });
@@ -639,9 +883,8 @@ customerRoutes.get('/orders/:id', async (req: AuthRequest, res) => {
     }
 
     const order = found[0];
-    const isAdmin = user.role === 'admin' || user.role === 'super_admin';
+    const isAdmin = isAdminPrivileged(user.role);
     if (order.customerUserId !== user.id && !isAdmin) {
-      // Allow restaurant owner or assigned delivery partner to read too
       const [restMatch, dpMatch] = await Promise.all([
         db
           .select()
@@ -666,6 +909,8 @@ customerRoutes.get('/orders/:id', async (req: AuthRequest, res) => {
         return;
       }
     }
+
+    const isTerminal = ['delivered', 'cancelled', 'refunded'].includes(order.status);
 
     const [restaurantRows, items, history, paymentRows, partnerRows, latestLocation] =
       await Promise.all([
@@ -693,13 +938,21 @@ customerRoutes.get('/orders/:id', async (req: AuthRequest, res) => {
               .where(eq(deliveryPartners.id, order.deliveryPartnerId))
               .limit(1)
           : Promise.resolve([]),
-        db
-          .select()
-          .from(deliveryLocations)
-          .where(eq(deliveryLocations.orderId, order.id))
-          .orderBy(desc(deliveryLocations.recordedAt))
-          .limit(1),
+        isTerminal
+          ? Promise.resolve([])
+          : db
+              .select()
+              .from(deliveryLocations)
+              .where(eq(deliveryLocations.orderId, order.id))
+              .orderBy(desc(deliveryLocations.recordedAt))
+              .limit(1),
       ]);
+
+    const partnerInfo = partnerRows[0]
+      ? isTerminal
+        ? { ...partnerRows[0], currentLat: null, currentLng: null }
+        : partnerRows[0]
+      : null;
 
     res.json({
       order,
@@ -707,8 +960,8 @@ customerRoutes.get('/orders/:id', async (req: AuthRequest, res) => {
       items,
       history,
       payment: paymentRows[0] ?? null,
-      deliveryPartner: partnerRows[0] ?? null,
-      latestLocation: latestLocation[0] ?? null,
+      deliveryPartner: partnerInfo,
+      latestLocation: isTerminal ? null : latestLocation[0] ?? null,
     });
   } catch (error) {
     console.error('Order details error:', error);
@@ -747,14 +1000,34 @@ customerRoutes.post('/orders/:id/cancel', async (req: AuthRequest, res) => {
     }
 
     await db.transaction(async (tx) => {
-      await tx
+      const updated = await tx
         .update(orders)
         .set({
           status: 'cancelled',
           cancellationReason: reason,
           updatedAt: new Date(),
         })
-        .where(eq(orders.id, orderId));
+        .where(
+          and(
+            eq(orders.id, orderId),
+            inArray(orders.status, ['order_placed', 'restaurant_accepted']),
+          ),
+        )
+        .returning({ id: orders.id });
+
+      if (updated.length === 0) {
+        throw new Error('ORDER_ALREADY_UPDATED');
+      }
+
+      if (order.coinsRedeemedInr > 0) {
+        await tx
+          .update(users)
+          .set({
+            loyaltyCoins: sql`${users.loyaltyCoins} + ${order.coinsRedeemedInr}`,
+            updatedAt: new Date(),
+          })
+          .where(eq(users.id, user.id));
+      }
 
       await tx.insert(orderStatusHistory).values({
         orderId,
@@ -762,7 +1035,10 @@ customerRoutes.post('/orders/:id/cancel', async (req: AuthRequest, res) => {
         toStatus: 'cancelled',
         changedByUserId: user.id,
         actorRole: user.role,
-        note: reason,
+        note:
+          order.coinsRedeemedInr > 0
+            ? `${reason} (${order.coinsRedeemedInr} TAQVION Coins refunded)`
+            : reason,
       });
 
       if (order.paymentStatus === 'paid') {
@@ -777,7 +1053,7 @@ customerRoutes.post('/orders/:id/cancel', async (req: AuthRequest, res) => {
     });
 
     broadcastEvent(
-      [`order:${orderId}`, `restaurant:${order.restaurantId}`, 'role:super_admin'],
+      [`order:${orderId}`, `restaurant:${order.restaurantId}`, 'role:founder', 'role:super_admin'],
       'order:updated',
       { orderId, status: 'cancelled' },
     );
@@ -842,7 +1118,7 @@ customerRoutes.post('/orders/:id/refund', async (req: AuthRequest, res) => {
       return refRow;
     });
 
-    broadcastEvent(['role:super_admin', `order:${orderId}`], 'notification:new', {
+    broadcastEvent(['role:founder', 'role:super_admin', `order:${orderId}`], 'notification:new', {
       title: `Refund Request for ${order.orderNumber}`,
     });
 
@@ -853,6 +1129,7 @@ customerRoutes.post('/orders/:id/refund', async (req: AuthRequest, res) => {
   }
 });
 
+// Verified Order Review Creation (requires delivered order belonging to customer)
 customerRoutes.post('/reviews', async (req: AuthRequest, res) => {
   try {
     const user = req.dbUser!;
@@ -870,18 +1147,69 @@ customerRoutes.post('/reviews', async (req: AuthRequest, res) => {
       return;
     }
 
+    let verifiedOrderId: number | null = null;
+    if (orderId) {
+      const ordRows = await db
+        .select()
+        .from(orders)
+        .where(
+          and(
+            eq(orders.id, Number(orderId)),
+            eq(orders.customerUserId, user.id),
+            eq(orders.restaurantId, rId),
+            eq(orders.status, 'delivered'),
+          ),
+        )
+        .limit(1);
+      if (ordRows.length === 0) {
+        res.status(403).json({
+          error: 'Only delivered orders placed by your account at this restaurant can be reviewed.',
+        });
+        return;
+      }
+      const existingReview = await db
+        .select()
+        .from(reviews)
+        .where(and(eq(reviews.orderId, Number(orderId)), eq(reviews.customerUserId, user.id)))
+        .limit(1);
+      if (existingReview.length > 0) {
+        res.status(409).json({ error: 'You have already reviewed this order.' });
+        return;
+      }
+      verifiedOrderId = Number(orderId);
+    } else {
+      const deliveredAtRest = await db
+        .select({ id: orders.id })
+        .from(orders)
+        .where(
+          and(
+            eq(orders.customerUserId, user.id),
+            eq(orders.restaurantId, rId),
+            eq(orders.status, 'delivered'),
+          ),
+        )
+        .orderBy(desc(orders.createdAt))
+        .limit(1);
+      if (deliveredAtRest.length === 0) {
+        res.status(403).json({
+          error: 'Complete at least one delivered order from this restaurant before posting a review.',
+        });
+        return;
+      }
+      verifiedOrderId = deliveredAtRest[0].id;
+    }
+
     const inserted = await db
       .insert(reviews)
       .values({
         restaurantId: rId,
-        orderId: orderId ? Number(orderId) : null,
+        orderId: verifiedOrderId,
         customerUserId: user.id,
         rating: numRating,
         comment: String(comment ?? '').trim(),
       })
       .returning();
 
-    // Recalculate restaurant rating
     const allReviews = await db.select().from(reviews).where(eq(reviews.restaurantId, rId));
     const avg =
       allReviews.reduce((sum, r) => sum + r.rating, 0) / Math.max(1, allReviews.length);
@@ -935,7 +1263,7 @@ customerRoutes.post('/support-tickets', async (req: AuthRequest, res) => {
       .returning();
 
     await db.insert(notifications).values({
-      targetRole: 'super_admin',
+      targetRole: 'founder',
       title: 'New Support Ticket',
       body: `${req.dbUser!.fullName}: ${subject.trim()}`,
       type: 'support',
@@ -949,13 +1277,41 @@ customerRoutes.post('/support-tickets', async (req: AuthRequest, res) => {
   }
 });
 
+// Scoped Notification Read (prevents IDOR across users/roles)
 customerRoutes.patch('/notifications/:id/read', async (req: AuthRequest, res) => {
-  const id = Number(req.params.id);
-  await db.update(notifications).set({ isRead: true }).where(eq(notifications.id, id));
-  res.json({ ok: true });
+  try {
+    const id = Number(req.params.id);
+    const user = req.dbUser!;
+    const roleTargets =
+      user.role === 'founder' ? ['founder', 'super_admin'] : [user.role];
+
+    const updated = await db
+      .update(notifications)
+      .set({ isRead: true })
+      .where(
+        and(
+          eq(notifications.id, id),
+          or(
+            eq(notifications.userId, user.id),
+            and(isNull(notifications.userId), inArray(notifications.targetRole, roleTargets)),
+          ),
+        ),
+      )
+      .returning({ id: notifications.id });
+
+    if (updated.length === 0) {
+      res.status(404).json({ error: 'Notification not found or not accessible.' });
+      return;
+    }
+
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Notification mark read failed:', error);
+    res.status(500).json({ error: 'Unable to update notification.' });
+  }
 });
 
-// Razorpay Webhook Router (unauthenticated endpoint verified via HMAC signature)
+// Razorpay Webhook Router (unauthenticated endpoint verified via HMAC timing-safe signature)
 export const webhookRoutes = Router();
 
 webhookRoutes.post('/webhooks/razorpay', async (req, res) => {
@@ -970,14 +1326,19 @@ webhookRoutes.post('/webhooks/razorpay', async (req, res) => {
     }
 
     const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-    const isValid = Boolean(signature && expected === signature);
+    const isValid = safeTimingEqualHex(expected, signature);
     const payload = req.body as {
       event?: string;
-      payload?: { payment?: { entity?: { id?: string; order_id?: string } } };
+      payload?: {
+        payment?: { entity?: { id?: string; order_id?: string } };
+        refund?: { entity?: { id?: string; payment_id?: string } };
+      };
     };
-    const eventId = String(req.headers['x-razorpay-event-id'] ?? `${Date.now()}_${Math.random()}`);
 
-    // Duplicate event protection
+    const headerEventId = String(req.headers['x-razorpay-event-id'] ?? '').trim();
+    const deterministicHash = crypto.createHash('sha256').update(rawBody).digest('hex');
+    const eventId = headerEventId || `sha256_${deterministicHash}`;
+
     const existing = await db
       .select()
       .from(paymentWebhookEvents)
@@ -1002,6 +1363,8 @@ webhookRoutes.post('/webhooks/razorpay', async (req, res) => {
     }
 
     const paymentEntity = payload.payload?.payment?.entity;
+    const refundEntity = payload.payload?.refund?.entity;
+
     if (payload.event === 'payment.captured' && paymentEntity?.order_id) {
       const pRows = await db
         .select()
@@ -1021,6 +1384,42 @@ webhookRoutes.post('/webhooks/razorpay', async (req, res) => {
           await tx
             .update(orders)
             .set({ paymentStatus: 'paid', updatedAt: new Date() })
+            .where(eq(orders.id, pRows[0].orderId));
+        });
+      }
+    } else if (payload.event === 'payment.failed' && paymentEntity?.order_id) {
+      const pRows = await db
+        .select()
+        .from(payments)
+        .where(eq(payments.razorpayOrderId, paymentEntity.order_id))
+        .limit(1);
+      if (pRows.length > 0) {
+        await db.transaction(async (tx) => {
+          await tx
+            .update(payments)
+            .set({ status: 'failed', updatedAt: new Date() })
+            .where(eq(payments.id, pRows[0].id));
+          await tx
+            .update(orders)
+            .set({ paymentStatus: 'failed', updatedAt: new Date() })
+            .where(eq(orders.id, pRows[0].orderId));
+        });
+      }
+    } else if (payload.event === 'refund.processed' && refundEntity?.payment_id) {
+      const pRows = await db
+        .select()
+        .from(payments)
+        .where(eq(payments.razorpayPaymentId, refundEntity.payment_id))
+        .limit(1);
+      if (pRows.length > 0) {
+        await db.transaction(async (tx) => {
+          await tx
+            .update(payments)
+            .set({ status: 'refunded', updatedAt: new Date() })
+            .where(eq(payments.id, pRows[0].id));
+          await tx
+            .update(orders)
+            .set({ status: 'refunded', paymentStatus: 'refunded', updatedAt: new Date() })
             .where(eq(orders.id, pRows[0].orderId));
         });
       }
